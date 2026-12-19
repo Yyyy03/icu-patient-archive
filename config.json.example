@@ -1,0 +1,7 @@
+{
+  "base_url": "https://example.invalid/v1",
+  "api_key": "replace_me",
+  "model": "replace_me",
+  "max_tokens": 4096,
+  "max_input_chars": 15000
+}
