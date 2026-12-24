@@ -303,13 +303,23 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
     if requester is None:
         import httpx
         from openai import OpenAI
-        http=httpx.Client(trust_env=False,timeout=300)
-        client=OpenAI(base_url=cfg['base_url'],api_key=cfg['api_key'],http_client=http,max_retries=0)
+        timeout=httpx.Timeout(600 if (publication_context or {}).get('kind')=='daily' else 300,connect=20)
+        http=httpx.Client(trust_env=False,timeout=timeout)
+        client=OpenAI(base_url=cfg['base_url'],api_key=cfg['api_key'],http_client=http,max_retries=0,timeout=timeout)
         wire_index=0
         def requester(messages):
             nonlocal wire_index,last_wire
             parameters=review_request_parameters(cfg)
-            response=client.chat.completions.create(messages=messages,**parameters)
+            from openai import InternalServerError
+            try:
+                response=client.chat.completions.create(messages=messages,**parameters)
+            except InternalServerError as exc:
+                # Retry only this failed review call, never a publication.
+                if exc.status_code not in (500,502,503,504):
+                    raise
+                import time
+                time.sleep(3)
+                response=client.chat.completions.create(messages=messages,**parameters)
             if cfg.get('backend')=='deepseek_api':
                 wire_index+=1
                 wire_dir=Path('output/deepseek_review/wire');wire_dir.mkdir(parents=True,exist_ok=True)
@@ -344,8 +354,10 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
                 rubric=rubric.replace('每条只含source_id、quote','每条只含citation_id')
                 contract['coverage_entry']={'citation_id':'C000001'}
                 contract['rules']='Use only citation_id values from provided sources. Each coverage entry has exactly citation_id; do not copy or rewrite quote text. Still audit all clinical claims against complete sources and check selected spans semantically support each field. An approved candidate is identical to input and issues is empty.'
-            messages=[{'role':'system','content':rubric},{'role':'user','content':json.dumps({'review_phase':phase,'candidate':candidate,'sources':segments if use_citation_ids else evidence,'local_issues':local_gate(candidate)+extra_issues+protocol_feedback,'previous_review_issues':previous_issues,'response_contract':contract,'publication_requirements':publication_requirements or {}},ensure_ascii=False)}]
-            if len(json.dumps(messages,ensure_ascii=False))>int(os.environ.get('PATIENT_ARCHIVE_REVIEW_MAX_INPUT_CHARS','180000')):
+            if use_citation_ids:
+                rubric+='\n仅输出四个顶层键 verdict、issues、candidate、coverage。candidate 的分组与字段名完全沿用输入。coverage 的键为 required_coverage_keys 中的完整字符串，每项为非空数组。即使只改一字也必须用 revise 并给出问题，approved 必须逐字相同且 issues 为空数组。'
+            messages=[{'role':'system','content':rubric},{'role':'user','content':json.dumps({'review_phase':phase,'candidate':candidate,'sources':segments if use_citation_ids else evidence,'local_issues':local_gate(candidate)+extra_issues+protocol_feedback,'previous_review_issues':previous_issues,'response_contract':contract,'publication_requirements':publication_requirements or {}},ensure_ascii=False,separators=(',',':'))}]
+            if len(json.dumps(messages,ensure_ascii=False,separators=(',',':')))>int(os.environ.get('PATIENT_ARCHIVE_REVIEW_MAX_INPUT_CHARS','180000')):
                 raise ReviewRejected('完整审核请求含引用定位信息超限；未截断，也未发布')
             try:
                 raw_result=requester(messages)

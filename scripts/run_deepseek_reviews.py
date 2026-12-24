@@ -135,7 +135,7 @@ def readback_with_reconnect(pid, packet, decision, before):
             return readback(connection, pid, packet, decision, before)
         except Exception as exc:
             error_code = exc.args[0] if exc.args and isinstance(exc.args[0], int) else None
-            if attempt == 2 or error_code not in {2006, 2013, 2055}:
+            if attempt == 2 or error_code not in {2003, 2006, 2013, 2055}:
                 raise
         finally:
             close_connection(connection, rollback=True)

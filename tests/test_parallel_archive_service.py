@@ -1,0 +1,48 @@
+import datetime as dt
+import sys
+from pathlib import Path
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
+import parallel_archive_service as service
+
+
+def test_cutoff_switches_only_at_eight():
+    assert service.cutoff(dt.datetime(2026,12,24,7,59))==dt.date(2026,12,22)
+    assert service.cutoff(dt.datetime(2026,12,24,8))==dt.date(2026,12,23)
+
+
+def test_one_chart_one_queue_and_busy_holds(monkeypatch):
+    monkeypatch.setattr(service.job.sync,'patient_log_reference',lambda x:x)
+    old=dt.date(2024,1,1)
+    today=dt.date(2026,12,23)
+    queues=service.partition({p:[today,old] for p in 'abcdef'},set('ab'),{'a':{today},'c':{today}},set('e'),set('f'),{})
+    assert {k:{v[-2] for v in rows} for k,rows in queues.items()}=={'daily':set('ab'),'history':{'c'},'first':{'d'}}
+    assert all(row[-1]==old for rows in queues.values() for row in rows)
+
+
+def test_no_retry_on_blocked_packet(monkeypatch):
+    monkeypatch.setattr(service,'packet_for',lambda *args:(None,None,None,'hash'))
+    assert service.process('test','test',None,'model',{},None,{'hash':{'status':'readback_failed'}})['status']=='deferred'
+
+
+def test_size_hold_is_bound_to_snapshot_and_budget(monkeypatch):
+    monkeypatch.setattr(service,'packet_for',lambda *args:(None,None,{'publication_context':{'kind':'bootstrap'}},'hash'))
+    monkeypatch.setattr(service.worker,'review_slot',lambda *args:dict(status='reviewed'))
+    ledger={'hash':dict(size_block=service.review_budget(),error_type='ReviewRejected')}
+    assert service.process('test','test',None,'model',{},None,ledger)['status']=='oversize_deferred'
+    monkeypatch.setenv('PATIENT_ARCHIVE_REVIEW_MAX_INPUT_CHARS','181234')
+    assert service.process('test','test',None,'model',{},None,ledger)['status']=='reviewed'
+
+
+def test_readback_reconnect_only(monkeypatch):
+    calls=[]
+    def connect():
+        calls.append(True)
+        if len(calls)==1:
+            raise OSError(2003,'connect failed')
+        from unittest.mock import MagicMock
+        return MagicMock()
+    monkeypatch.setattr(service.worker.p.db,'connect_database',connect)
+    monkeypatch.setattr(service.worker,'readback',lambda *a,**kw: {'ok':True})
+    monkeypatch.setattr(service.worker.time,'sleep',lambda n:None)
+    assert service.worker.readback_with_reconnect('id',{'publication_context':{}},{},[])=={'ok':True}
+    assert len(calls)==2
