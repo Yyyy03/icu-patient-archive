@@ -46,3 +46,21 @@ def test_readback_reconnect_only(monkeypatch):
     monkeypatch.setattr(service.worker.time,'sleep',lambda n:None)
     assert service.worker.readback_with_reconnect('id',{'publication_context':{}},{},[])=={'ok':True}
     assert len(calls)==2
+
+
+def test_day_workers_can_help_but_never_lend_bootstrap_model():
+    q = dict(daily=[], history=[1], first=[])
+    assert service.choose_lane("daily", q) == "history"
+    assert service.choose_lane("first", q) is None
+    q.update(daily=[1],history=[])
+    assert service.choose_lane("history", q) == "daily"
+    q.update(first=[1])
+    assert service.choose_lane("first", q) == "first"
+
+
+def test_throttling_and_verified_recovery():
+    adjust = service.adjust_limit
+    assert adjust(16,16,"RateLimitError","held_or_failed",100,0)==(13,100)
+    assert adjust(13,16,"RateLimitError","held_or_failed",101,100)==(13,100)
+    assert adjust(13,16,None,"published_verified",221,100)==(14,221)
+    assert adjust(16,16,None,"published_verified",221,100)==(16,100)

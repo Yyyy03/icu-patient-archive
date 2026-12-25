@@ -106,6 +106,25 @@ def review_budget():
     return 'compact-v1:' + os.environ.get('PATIENT_ARCHIVE_REVIEW_MAX_INPUT_CHARS','180000')
 
 
+def choose_lane(preferred, queues):
+    # Keep bootstrap-only reviewers isolated from daily clinical reviews.
+    if queues[preferred]:
+        return preferred
+    if preferred != 'first':
+        other = 'history' if preferred == 'daily' else 'daily'
+        if queues[other]:
+            return other
+    return None
+
+
+def adjust_limit(limit, ceiling, error, status, now, last_change):
+    if error == 'RateLimitError' and now-last_change >= 30:
+        return max(4, limit-3), now
+    if status == 'published_verified' and now-last_change >= 120 and limit < ceiling:
+        return limit+1, now
+    return limit, last_change
+
+
 def serve():
     cfg=worker.p.gate.review_config()
     if cfg.get('backend')!='deepseek_api':
@@ -123,7 +142,12 @@ def serve():
     rotation=json.loads(rotation_path.read_text('utf8')) if rotation_path.exists() else {}
     active={}
     counts={}
-    slots=[('daily',cfg['model'])]*6+[('history',cfg['model'])]*4
+    ceiling=max(10,min(24,int(os.getenv('PATIENT_ARCHIVE_DAY_SLOTS','16'))))
+    limit=ceiling
+    last_change=float('-inf')
+    slots=[('daily',cfg['model']),('history',cfg['model'])]*5
+    slots += [('history',cfg['model'])]*(ceiling-10)
+    assigned={}
     if os.getenv('PATIENT_ARCHIVE_MULTI_BOOTSTRAP')=='1' and cfg['base_url'].rstrip('/')=='https://openapi.seu.edu.cn/v1':
         slots += [('first','glm5.3-flash')]*6+[('first','qwen4-35b-a3b')]*1
     else:
@@ -168,15 +192,18 @@ def serve():
                     event=future.result()
                 except Exception as exc:
                     event=dict(status='error',error_type=type(exc).__name__)
-                event.update(patient_ref=ref,lane=slot[0],at=str(now))
+                lane,started_at=assigned.pop(ref)
+                event.update(patient_ref=ref,lane=lane,at=str(now),elapsed_s=round(time.monotonic()-started_at,1))
                 if event.get('packet_sha256'):
                     worker.save_review_event(ledger,event['packet_sha256'],event,60)
                 job.audit(out/('events_'+str(now.date())+'.jsonl'),{k:event[k] for k in
-                    ('patient_ref','lane','at','status','reviewer_model','error_type','packet_sha256') if k in event})
-                lane_counts=counts.setdefault(slot[0],{})
+                    ('patient_ref','lane','at','elapsed_s','status','reviewer_model','error_type','packet_sha256') if k in event})
+                lane_counts=counts.setdefault(lane,{})
                 status=event['status']
                 lane_counts[status]=lane_counts.get(status,0)+1
                 fatal |= bool(event.get('fatal_configuration'))
+                if lane != 'first':
+                    limit,last_change=adjust_limit(limit,ceiling,event.get('error_type'),status,time.monotonic(),last_change)
                 if event.get('error_type')=='RateLimitError':
                     cooldown[slot[1]]=time.monotonic()+60
                 del active[ref]
@@ -186,22 +213,33 @@ def serve():
             if (out/'drain.flag').exists():
                 if not active:
                     return
+                worker.write(out/'latest.json',dict(started=started,heartbeat=str(now),through=str(end),
+                    draining=True,active={name:sum(v[0]==name for v in assigned.values()) for name in queues},
+                    queued={k:len(v) for k,v in queues.items()},counts=counts))
                 time.sleep(1)
                 continue
+            # Alternate reserved slots so recovery from throttling cannot starve either queue.
+            slots.sort(key=lambda slot: (sum(v[0]==slot[0] for v in assigned.values()) /
+                (5 if slot[0]=='daily' else ceiling-5)) if slot[0]!='first' else 0)
             for slot in list(slots):
-                lane,model=slot
-                if fatal or not queues[lane] or cooldown.get(model,0)>time.monotonic():
+                preferred,model=slot
+                lane=choose_lane(preferred,queues)
+                if lane != 'first' and sum(v[0]!='first' for v in assigned.values())>=limit:
+                    continue
+                if fatal or not lane or cooldown.get(model,0)>time.monotonic():
                     continue
                 *_,ref,pid,day=queues[lane].pop()
                 if ref in active:
                     continue
                 if planning is not None:
                     since_scan.add(ref)
+                assigned[ref]=(lane,time.monotonic())
                 rotation[ref]=time.time()
                 active[ref]=(pool.submit(process,pid,ref,day,model,cfg,generator,ledger),slot)
                 slots.remove(slot)
             worker.write(out/'latest.json',dict(started=started,heartbeat=str(now),through=str(end),planning=planning is not None,
-                active={name:sum(s[0]==name for f,s in active.values()) for name in queues},
+                day_limit=limit,day_ceiling=ceiling,
+                active={name:sum(s[0]==name for s in assigned.values()) for name in queues},
                 queued={k:len(v) for k,v in queues.items()},counts=counts,corrections=stats))
             time.sleep(1)
 
