@@ -22,6 +22,12 @@ def daily_signal(now):
     worker.write(request, dict(through=str(cutoff(now)), requested_at=now.isoformat()))
 
 
+def recent_cohort(groups, latest, end):
+    start = end - dt.timedelta(days=29)
+    return {pid: sorted(set(day for day in days if day <= end))
+            for pid, days in groups.items() if pid in latest and start <= latest[pid] <= end}
+
+
 def plan(end):
     c = job.db.connect_database()
     try:
@@ -32,7 +38,10 @@ def plan(end):
                         "WHERE date < %s GROUP BY patient_id", (end+dt.timedelta(days=1),))
             latest = {row["patient_id"]:row["latest"] for row in cur.fetchall()}
             recent = {pid for pid,day in latest.items() if day >= end-dt.timedelta(days=6)}
-        return groups, recent, archived, stats, latest
+        groups = recent_cohort(groups, latest, end)
+        stats = dict(stats, cohort_patients=sum(d >= end-dt.timedelta(days=29) for d in latest.values()),
+                     cohort_pending=len(groups), cohort_work_days=sum(map(len, groups.values())))
+        return groups, recent.intersection(archived), archived, stats, latest
     finally:
         c.close()
 
@@ -109,6 +118,23 @@ def review_budget():
     return 'compact-v1:' + os.environ.get('PATIENT_ARCHIVE_REVIEW_MAX_INPUT_CHARS','180000')
 
 
+def enqueue_followup(queues, work, end, status):
+    pid, ref, newest, remaining, was_new = work
+    if status != 'published_verified' or not remaining or not end:
+        return
+    if not end - dt.timedelta(days=29) <= newest <= end:
+        return
+    # A first import still needs the daily model pass before the next day.
+    tail = remaining if was_new else remaining[1:]
+    if not tail:
+        return
+    lane = 'daily' if newest >= end-dt.timedelta(days=6) else 'history'
+    queues[lane].append((-newest.toordinal(), -1, False, len(tail),
+                         -tail[0].toordinal(), ref, pid, tail[0]))
+    queues[lane].sort(reverse=True)
+    return tail
+
+
 def choose_lane(preferred, queues):
     # Keep bootstrap-only reviewers isolated from daily clinical reviews.
     # Both daily and historical slots use the same reviewer. Compare the
@@ -156,6 +182,8 @@ def serve():
     slots=[('daily',cfg['model']),('history',cfg['model'])]*5
     slots += [('history',cfg['model'])]*(ceiling-10)
     assigned={}
+    working={}
+    tails={}
     if os.getenv('PATIENT_ARCHIVE_MULTI_BOOTSTRAP')=='1' and cfg['base_url'].rstrip('/')=='https://openapi.seu.edu.cn/v1':
         slots += [('first','glm5.3-flash')]*6+[('first','qwen4-35b-a3b')]*1
     else:
@@ -183,7 +211,24 @@ def serve():
                 else:
                     end=proposed
                     held=worker.source_holds(ledger)|worker.readback_holds(ledger)
+                    # A verified continuation queued during this scan must not be
+                    # discarded when the older planning snapshot replaces queues.
+                    continuations = [row for queue in queues.values() for row in queue
+                                     if row[1] == -1 and row[-2] in groups
+                                     and row[-3] not in active and row[-3] not in held]
+                    old_tails=tails
+                    tails=dict(groups)
                     queues=partition(groups,recent,archived,held,set(active)|since_scan,rotation,latest)
+                    for row in continuations:
+                        pid=row[-2]
+                        if row[-3] not in since_scan:
+                            continue
+                        tails[pid]=old_tails[pid]
+                        archived.setdefault(pid,set())
+                        lane='daily' if pid in recent else 'history'
+                        queues[lane].append((-latest[pid].toordinal(),*row[1:]))
+                    for queue in queues.values():
+                        queue.sort(reverse=True)
                     next_plan=time.monotonic()+600
                     worker.write(rotation_path,rotation)
                 planning=None
@@ -214,6 +259,11 @@ def serve():
                     limit,last_change=adjust_limit(limit,ceiling,event.get('error_type'),status,time.monotonic(),last_change)
                 if event.get('error_type')=='RateLimitError':
                     cooldown[slot[1]]=time.monotonic()+60
+                work=working.pop(ref)
+                tail=enqueue_followup(queues,work,end,status)
+                if tail:
+                    tails[work[0]]=tail
+                    archived.setdefault(work[0],set()).add(work[3][0])
                 del active[ref]
                 slots.append(slot)
             if fatal and not active:
@@ -241,12 +291,16 @@ def serve():
                     continue
                 if planning is not None:
                     since_scan.add(ref)
+                if end != cutoff(now):
+                    break
+                working[ref]=(pid,ref,latest[pid],tails[pid],pid not in archived)
                 assigned[ref]=(lane,time.monotonic())
                 rotation[ref]=time.time()
                 active[ref]=(pool.submit(process,pid,ref,day,model,cfg,generator,ledger),slot)
                 slots.remove(slot)
             worker.write(out/'latest.json',dict(started=started,heartbeat=str(now),through=str(end),planning=planning is not None,
-                day_limit=limit,day_ceiling=ceiling,priority='latest_source_desc',
+                day_limit=limit,day_ceiling=ceiling,priority='recent_30d_full_chart',
+                cohort_start=str(end-dt.timedelta(days=29)) if end else None,
                 next_source={k:str(dt.date.fromordinal(-v[-1][0])) if v else None for k,v in queues.items()},
                 active={name:sum(s[0]==name for s in assigned.values()) for name in queues},
                 queued={k:len(v) for k,v in queues.items()},counts=counts,corrections=stats))

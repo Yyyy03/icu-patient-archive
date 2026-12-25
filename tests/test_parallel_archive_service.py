@@ -78,3 +78,28 @@ def test_latest_source_before_rotation_and_gap_size(monkeypatch):
     assert q['daily'].pop()[-2:]==('a',older)
     assert service.choose_lane('daily',q)=='history'
     assert q['first'].pop()[-2:]==('d',older)
+
+
+def test_recent_cohort_retains_history_and_excludes_old_patients():
+    end=dt.date(2026,12,24)
+    start=end-dt.timedelta(days=29)
+    old=start-dt.timedelta(days=1)
+    groups={'a':[start,old,start],'b':[old],'c':[old,end]}
+    assert service.recent_cohort(groups,{'a':start,'b':old,'c':end},end)=={
+        'a':[old,start],'c':[old,end]}
+
+
+def test_only_verified_chart_continues_in_order():
+    end=dt.date(2026,12,24)
+    prior=dt.date(2026,10,1)
+    q={'daily':[],'history':[],'first':[]}
+    work=('p','ref',end,[prior,end],False)
+    for status in ['readback_failed','held_or_failed','deferred','generation_failed']:
+        assert service.enqueue_followup(q,work,end,status) is None
+    assert not q['daily']
+    assert service.enqueue_followup(q,work,end,'published_verified')==[end]
+    assert q['daily'].pop()[-1]==end
+    bootstrap=(*work[:-1],True)
+    assert service.enqueue_followup(q,bootstrap,end,'published_verified')==[prior,end]
+    assert q['daily'].pop()[-1]==prior
+    assert not service.enqueue_followup(q,work,end+dt.timedelta(days=30),'published_verified')
