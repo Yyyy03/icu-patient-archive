@@ -28,15 +28,16 @@ def plan(end):
         current, history, groups, stats = job.planned_work(c, job.DAILY_START, end, True)
         archived = job.archive_dates(c)
         with c.cursor() as cur:
-            cur.execute("SELECT DISTINCT patient_id FROM patient_info WHERE date >= %s AND date < %s",
-                        (end-dt.timedelta(days=6),end+dt.timedelta(days=1)))
-            recent = {row["patient_id"] for row in cur.fetchall()}
-        return groups, recent, archived, stats
+            cur.execute("SELECT patient_id, MAX(DATE(date)) AS latest FROM patient_info "
+                        "WHERE date < %s GROUP BY patient_id", (end+dt.timedelta(days=1),))
+            latest = {row["patient_id"]:row["latest"] for row in cur.fetchall()}
+            recent = {pid for pid,day in latest.items() if day >= end-dt.timedelta(days=6)}
+        return groups, recent, archived, stats, latest
     finally:
         c.close()
 
 
-def partition(groups, recent, archived, held, busy, rotation):
+def partition(groups, recent, archived, held, busy, rotation, latest=None):
     queues = {"daily": [], "history": [], "first": []}
     for pid, days in groups.items():
         ref = job.sync.patient_log_reference(pid)
@@ -44,7 +45,9 @@ def partition(groups, recent, archived, held, busy, rotation):
             continue
         lane = "daily" if pid in recent else ("history" if pid in archived else "first")
         day = min(days)
-        queues[lane].append((rotation.get(ref,0), day in archived.get(pid,()),
+        # Newest source day determines chart priority, never reverse clinical chronology.
+        newest = (latest or {}).get(pid) or max(days)
+        queues[lane].append((-newest.toordinal(),rotation.get(ref,0), day in archived.get(pid,()),
                              len(days), -day.toordinal(), ref, pid, day))
     return {name:sorted(rows,reverse=True) for name,rows in queues.items()}
 
@@ -108,6 +111,11 @@ def review_budget():
 
 def choose_lane(preferred, queues):
     # Keep bootstrap-only reviewers isolated from daily clinical reviews.
+    # Both daily and historical slots use the same reviewer. Compare the
+    # newest eligible head before falling back to the preferred lane.
+    if preferred != 'first' and queues['daily'] and queues['history']:
+        return min((preferred, 'history' if preferred=='daily' else 'daily'),
+                   key=lambda lane: queues[lane][-1][0])
     if queues[preferred]:
         return preferred
     if preferred != 'first':
@@ -168,14 +176,14 @@ def serve():
             stamp=request.stat().st_mtime_ns if request.exists() else 0
             if planning is not None and planning.done():
                 try:
-                    groups,recent,archived,stats=planning.result()
+                    groups,recent,archived,stats,latest=planning.result()
                 except Exception as exc:
                     worker.write(out/'planning_error.json',dict(at=str(now),error=type(exc).__name__))
                     next_plan=time.monotonic()+60
                 else:
                     end=proposed
                     held=worker.source_holds(ledger)|worker.readback_holds(ledger)
-                    queues=partition(groups,recent,archived,held,set(active)|since_scan,rotation)
+                    queues=partition(groups,recent,archived,held,set(active)|since_scan,rotation,latest)
                     next_plan=time.monotonic()+600
                     worker.write(rotation_path,rotation)
                 planning=None
@@ -238,7 +246,8 @@ def serve():
                 active[ref]=(pool.submit(process,pid,ref,day,model,cfg,generator,ledger),slot)
                 slots.remove(slot)
             worker.write(out/'latest.json',dict(started=started,heartbeat=str(now),through=str(end),planning=planning is not None,
-                day_limit=limit,day_ceiling=ceiling,
+                day_limit=limit,day_ceiling=ceiling,priority='latest_source_desc',
+                next_source={k:str(dt.date.fromordinal(-v[-1][0])) if v else None for k,v in queues.items()},
                 active={name:sum(s[0]==name for s in assigned.values()) for name in queues},
                 queued={k:len(v) for k,v in queues.items()},counts=counts,corrections=stats))
             time.sleep(1)

@@ -64,3 +64,17 @@ def test_throttling_and_verified_recovery():
     assert adjust(13,16,"RateLimitError","held_or_failed",101,100)==(13,100)
     assert adjust(13,16,None,"published_verified",221,100)==(14,221)
     assert adjust(16,16,None,"published_verified",221,100)==(16,100)
+
+
+def test_latest_source_before_rotation_and_gap_size(monkeypatch):
+    monkeypatch.setattr(service.job.sync,'patient_log_reference',lambda x:x)
+    older=dt.date(2024,1,1)
+    middle=dt.date(2025,1,1)
+    newest=dt.date(2026,12,24)
+    q=service.partition({'a':[older,middle],'b':[middle],'c':[middle],'d':[older]},
+                        {'a'},{'a':{newest},'b':{older}},set(),set(),{'a':999,'d':999},
+                        {'a':newest,'b':middle,'c':middle,'d':newest})
+    assert service.choose_lane('history',q)=='daily'
+    assert q['daily'].pop()[-2:]==('a',older)
+    assert service.choose_lane('daily',q)=='history'
+    assert q['first'].pop()[-2:]==('d',older)
