@@ -25,7 +25,15 @@ class SharedLockBusy(RuntimeError):
 def write(path, value):
     temp = path.with_suffix('.tmp')
     temp.write_text(json.dumps(value, ensure_ascii=False, indent=2, default=str), encoding='utf-8')
-    temp.replace(path)
+    # Windows readers may briefly deny delete-sharing during an atomic rename.
+    for attempt in range(9):
+        try:
+            temp.replace(path)
+            return
+        except PermissionError:
+            if attempt == 8:
+                raise
+            time.sleep(min(0.01 * 2**attempt, 0.25))
 
 
 def fresh(c, q, pid):

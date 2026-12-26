@@ -152,3 +152,26 @@ def test_retry_budget_is_scoped(monkeypatch):
     assert service.process('test','test',None,'m',dict(model='m'),None,{'hash':last})['limited']
     assert not service.worker.p.gate.repeat_review.get()
     assert not service.process('test','test',None,'m',dict(model='m'),None,{})['limited']
+
+
+def test_busy_status_file(monkeypatch,tmp_path):
+    import json
+    import pytest
+    dest=tmp_path/'latest.json'
+    real=Path.replace
+    calls=[]
+    def busy(path,target):
+        calls.append(1)
+        if len(calls)<3:
+            raise PermissionError()
+        return real(path,target)
+    monkeypatch.setattr(Path,'replace',busy)
+    monkeypatch.setattr(service.worker.time,'sleep',lambda _:None)
+    service.worker.write(dest,{'ok':1})
+    assert len(calls)==3 and json.loads(dest.read_text())=={'ok':1}
+    def denied(*args):
+        raise PermissionError()
+    monkeypatch.setattr(Path,'replace',denied)
+    with pytest.raises(PermissionError):
+        service.worker.write(dest,{'ok':2})
+    assert json.loads(dest.read_text())=={'ok':1}
