@@ -1110,6 +1110,9 @@ def call_json_model(
             # parser and validators below remain the authoritative guard.
             if "qwen" not in config.model.casefold():
                 request_kwargs["response_format"] = {"type": "json_object"}
+            # Retry a timed-out generation once within the existing attempt budget.
+            if type(last_error).__name__ in ("APITimeoutError","ReadTimeout","TimeoutError") and getattr(config,"timeout_seconds",0)==300:
+                request_kwargs["timeout"]=480
             response = client.chat.completions.create(**request_kwargs)
             response_text = _extract_response_text(response)
             # Gateways occasionally prepend a short explanation or otherwise
@@ -1135,8 +1138,12 @@ def call_json_model(
                     "转入后病情逐日日期缺失、重复或顺序错误":"逐日按输入日期升序，每日严格一行，不合并、不重复、不遗漏日期。",
                     "模型未返回严格 JSON":"仅返回合法JSON对象，字符串内部换行和双引号必须转义，不加代码围栏。",
                 }.get(str(exc),"核对原文和输出结构，返回规定字段。")
-                if str(exc)=="单日模型结果包含目标日之外的日期":
-                    visible_dates=sorted({match.group(1) for message in messages
+                if str(exc)=="单日结果的指标数值或单位与原始输入不符":
+                    correction+="监测数据只取monitoring_data，检验只取abnormal_labs_summary。按相应字段原文逐字保留数值、单位及标本，不换算、不四舍五入、不跨字段拼接。"
+                if str(exc) in ("单日模型结果包含目标日之外的日期","增量摘要的目标日行包含未知日期","全局趋势包含每日档案之外的日期","转入后病情包含每日档案之外的日期"):
+                    correction+="不得自行补全年份、推算跨日日期或把报告日期改作操作日期。"
+
+                    visible_dates=sorted({match.group(1) for message in messages if message.get("role")=="user"
                                           for match in DATE_RE.finditer(message.get("content",""))})
                     if visible_dates:
                         correction+="本次请求中可直接核对的完整日期为 "+"、".join(visible_dates)+"。"

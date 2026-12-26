@@ -187,6 +187,8 @@ def choose_lane(preferred, queues):
 
 
 def adjust_limit(limit, ceiling, error, status, now, last_change):
+    if error in ('InternalServerError','APITimeoutError') and now-last_change >= 120 and limit>8:
+        return max(8,limit-2),now
     if error == 'RateLimitError' and now-last_change >= 30:
         return max(4, limit-3), now
     if status == 'published_verified' and now-last_change >= 120 and limit < ceiling:
@@ -290,7 +292,7 @@ def serve():
                 if event.get('packet_sha256'):
                     worker.save_review_event(ledger,event['packet_sha256'],event,300 if event.get('error_type')=='InternalServerError' else 60)
                 job.audit(out/('events_'+str(now.date())+'.jsonl'),{k:event[k] for k in
-                    ('patient_ref','lane','at','elapsed_s','status','defer_reason','reviewer_model','error_type','packet_sha256') if k in event})
+                    ('patient_ref','lane','at','elapsed_s','status','defer_reason','http_status','reviewer_model','error_type','packet_sha256') if k in event})
                 lane_counts=counts.setdefault(lane,{})
                 status=event['status']
                 lane_counts[status]=lane_counts.get(status,0)+1

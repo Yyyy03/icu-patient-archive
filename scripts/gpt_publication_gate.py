@@ -351,12 +351,13 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
             parameters=review_request_parameters(cfg)
             from openai import InternalServerError
             try:
+                import time
+                sent=time.monotonic()
                 response=client.chat.completions.create(messages=messages,**parameters)
             except InternalServerError as exc:
                 # Retry only this failed review call, never a publication.
-                if exc.status_code not in (500,502,503,504) or (wire_index==0 and exc.status_code==504):
+                if exc.status_code not in (500,502,503,504) or (wire_index==0 and (exc.status_code==504 or time.monotonic()-sent>=120)):
                     raise
-                import time
                 time.sleep(3)
                 response=client.chat.completions.create(messages=messages,**parameters)
             if cfg.get('backend')=='deepseek_api':
@@ -389,6 +390,7 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
                 rubric+='\n先逐断言检查所选原始片段能否同时支持项目、值、单位、标本、时间及执行状态；缺一项就补充对应片段或待核，再从全部原文查遗漏。prepared_day_facts及new_daily仅用于定位，不独立证明新增医学事实。'
             if use_citation_ids and (publication_context or {}).get('kind')=='daily':
                 rubric+='\n首次检查时一次列全可证实的问题并在同一稿修正。复核时对照当前稿逐项核实，已修正的问题不要重复修改。修订仅改动有错误或重要遗漏的内容，保留其余原文。逐日行保持简明，末行必须为病情发展趋势。证据不足不得批准。'
+                rubric+='\nissues只列当前稿中有证据的具体错误、重要遗漏或未解决冲突，每项写明字段和依据。已核实正确、保留不变的事实只在coverage举证，不列入issues。上一轮问题仅供核对，不能照抄为本轮问题。revise必须针对问题实质修正正文；无法据原文解决的关键冲突须blocked。所有判断均以本轮完整证据为准。'
             phase='independent_exact_draft_recheck' if rounds else 'independent_assessment_and_revision'
             if rounds:
                 rubric+='\n本请求是修改后精确稿的独立复核。仍逐项对照原始资料核对新增事实、重要旧事实保留、时间/单位、去向、引用支持与格式。不得仅因上一轮反馈就认定正确；若无实质错误或重要遗漏，原样approved，不要为个人措辞偏好反复改写。发现真实错误仍须revise，来源冲突不能消解则blocked。历史第五章按已声明的上下文范围处理，不把本轮未提供全部历史原文当作删除旧重要事实的理由，也不让旧摘要自证新增事实。'
@@ -403,7 +405,7 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
             messages=[{'role':'system','content':rubric},{'role':'user','content':json.dumps({'review_phase':phase,'candidate':candidate,'sources':segments if use_citation_ids else evidence,'local_issues':local_gate(candidate)+extra_issues+protocol_feedback,'previous_review_issues':previous_issues,'response_contract':contract,'publication_requirements':publication_requirements or {}},ensure_ascii=False,separators=(',',':'))}]
             compact=False
             round_lookup=lookup
-            if can_compact and use_citation_ids and len(json.dumps(messages,ensure_ascii=False,separators=(',',':')))>review_char_limit():
+            if can_compact and use_citation_ids and len(json.dumps(messages,ensure_ascii=False,separators=(',',':')))>min(100000,review_char_limit()):
                 kept=compact_segments(evidence,publication_context,segments)
                 if kept is not None:
                     payload=json.loads(messages[-1]['content'])

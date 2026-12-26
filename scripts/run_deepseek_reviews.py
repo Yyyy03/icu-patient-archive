@@ -244,6 +244,9 @@ def review_one(item, ids, cfg):
             event['status'] = 'readback_failed'  # Commit outcome may be unknown; never republish blindly.
         event.setdefault('status', 'held_or_failed')
         event['error_type'] = type(exc).__name__
+        status_code=getattr(exc,'status_code',None)
+        if isinstance(status_code,int) and 400<=status_code<=599:
+            event['http_status']=status_code
         if isinstance(exc, (p.gate.ReviewRejected,p.sync.ModelOutputError)):
             event['reason'] = str(exc)
         if exc.args and isinstance(exc.args[0],int):event['database_error_code']=exc.args[0]

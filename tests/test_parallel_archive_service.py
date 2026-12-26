@@ -175,3 +175,27 @@ def test_busy_status_file(monkeypatch,tmp_path):
     with pytest.raises(PermissionError):
         service.worker.write(dest,{'ok':2})
     assert json.loads(dest.read_text())=={'ok':1}
+
+
+def test_gateway_backpressure_and_recovery():
+    f=service.adjust_limit
+    assert f(16,16,'InternalServerError','held_or_failed',200,0)==(14,200)
+    assert f(14,16,'InternalServerError','held_or_failed',201,200)==(14,200)
+    assert f(8,16,'APITimeoutError','held_or_failed',400,200)==(8,200)
+    assert f(14,16,None,'published_verified',400,200)==(15,400)
+
+
+def test_retry_timeout_does_not_extend_first_request():
+    from types import SimpleNamespace as NS
+    calls=[]
+    def create(**kwargs):
+        calls.append(kwargs)
+        if len(calls)==1:
+            raise TimeoutError()
+        return NS(choices=[NS(message=NS(content='{"value":"ok"}'),finish_reason='stop')])
+    client=NS(chat=NS(completions=NS(create=create)))
+    config=NS(max_input_chars=5000,max_retries=2,model='test',reasoning_effort='none',
+              timeout_seconds=300,retry_base_seconds=0)
+    result=service.job.sync.call_json_model(client,config,[],['value'],100)
+    assert result=={'value':'ok'}
+    assert len(calls)==2 and 'timeout' not in calls[0] and calls[1]['timeout']==480
