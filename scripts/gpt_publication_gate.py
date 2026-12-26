@@ -19,6 +19,7 @@ DEEPSEEK_ENDPOINT_MODELS = {
 }
 from contextvars import ContextVar
 BOOTSTRAP_MODELS = ('glm5.3-flash','qwen4-35b-a3b')
+repeat_review = ContextVar("repeat_review", default=False)
 bootstrap_model = ContextVar('bootstrap_model', default=None)
 
 
@@ -353,7 +354,7 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
                 response=client.chat.completions.create(messages=messages,**parameters)
             except InternalServerError as exc:
                 # Retry only this failed review call, never a publication.
-                if exc.status_code not in (500,502,503,504):
+                if exc.status_code not in (500,502,503,504) or (wire_index==0 and exc.status_code==504):
                     raise
                 import time
                 time.sleep(3)
@@ -374,6 +375,8 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
     citation_rounds=[]
     try:
         max_rounds = min(16,max(2,int(os.environ.get('PATIENT_ARCHIVE_REVIEW_MAX_ROUNDS','10')))) if cfg.get('backend')=='deepseek_api' else 3
+        if repeat_review.get():
+            max_rounds=min(max_rounds,5)
         previous_issues=[]
         for _ in range(max_rounds):
             contract = {'required_top_level_keys':['verdict','issues','candidate','coverage'],
@@ -384,6 +387,8 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
             rubric=RUBRIC.replace('独立GPT','独立'+cfg['model']) if cfg.get('backend')=='deepseek_api' else RUBRIC
             if (publication_context or {}).get('source_contract'):
                 rubric+='\n先逐断言检查所选原始片段能否同时支持项目、值、单位、标本、时间及执行状态；缺一项就补充对应片段或待核，再从全部原文查遗漏。prepared_day_facts及new_daily仅用于定位，不独立证明新增医学事实。'
+            if use_citation_ids and (publication_context or {}).get('kind')=='daily':
+                rubric+='\n首次检查时一次列全可证实的问题并在同一稿修正。复核时对照当前稿逐项核实，已修正的问题不要重复修改。修订仅改动有错误或重要遗漏的内容，保留其余原文。逐日行保持简明，末行必须为病情发展趋势。证据不足不得批准。'
             phase='independent_exact_draft_recheck' if rounds else 'independent_assessment_and_revision'
             if rounds:
                 rubric+='\n本请求是修改后精确稿的独立复核。仍逐项对照原始资料核对新增事实、重要旧事实保留、时间/单位、去向、引用支持与格式。不得仅因上一轮反馈就认定正确；若无实质错误或重要遗漏，原样approved，不要为个人措辞偏好反复改写。发现真实错误仍须revise，来源冲突不能消解则blocked。历史第五章按已声明的上下文范围处理，不把本轮未提供全部历史原文当作删除旧重要事实的理由，也不让旧摘要自证新增事实。'
@@ -474,6 +479,9 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
                     json.dump(receipt,handle,ensure_ascii=False,indent=2)
                 (directory/(patient_ref+'_'+receipt['candidate_sha256']+'.json')).write_text(json.dumps(receipt,ensure_ascii=False,indent=2),encoding='utf-8')
                 return candidate,receipt
+            if (use_citation_ids and result['verdict']=='revise'
+                    and len(rounds)>=3 and all(r['verdict']=='revise' and r['candidate']==candidate for r in rounds[-3:])):
+                raise ReviewRejected('连续三轮修订正文未变化，未发布')
             candidate=result['candidate']
         raise ReviewRejected('审核模型修改后仍未获得独立通过结论')
     finally:

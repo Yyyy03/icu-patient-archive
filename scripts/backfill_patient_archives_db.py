@@ -235,6 +235,16 @@ def rollback_quietly(connection):
         pass  # A disconnected connection must not hide a saved pending draft or its original error.
 
 
+def generation_category(exc):
+    for token, category in (("InternalServerError","gateway"),("RateLimitError","rate_limit"),
+                            ("Timeout","timeout"),("日期","date"),("单位","unit"),
+                            ("超限","length"),("超过","length"),("JSON","format"),
+                            ("趋势","trend"),("有限重试","transport")):
+        if token in str(exc):
+            return category
+    return "other"
+
+
 def run_patient(patient_id, dates, config, log):
     conn = client = http = None
     completed = 0
@@ -263,11 +273,11 @@ def run_patient(patient_id, dates, config, log):
                 return completed, 0
             except Exception as exc:
                 rollback_quietly(conn)
-                audit(log, {"patient_ref": sync.patient_log_reference(patient_id), "date": day, "status": "failed", "error_type": type(exc).__name__})
+                audit(log, {"patient_ref": sync.patient_log_reference(patient_id), "date": day, "status": "failed", "error_type": type(exc).__name__, "category": generation_category(exc)})
                 return completed, 1
         return completed, 0
     except Exception as exc:
-        audit(log, {"patient_ref": sync.patient_log_reference(patient_id), "status": "failed", "error_type": type(exc).__name__})
+        audit(log, {"patient_ref": sync.patient_log_reference(patient_id), "status": "failed", "error_type": type(exc).__name__, "category": generation_category(exc)})
         return completed, 1
     finally:
         for resource in (client, http, conn):

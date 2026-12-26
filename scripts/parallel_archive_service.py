@@ -90,6 +90,27 @@ def packet_for(pid, ref, day, cfg, ledger):
     return None
 
 
+def defer_reason(last, now):
+    if worker.policy.source_blocked(last):
+        return 'source_hold'
+    if last.get('status') in ('published_verified','readback_failed'):
+        return 'publication_guard'
+    if worker.policy.attempts_today(last, now) >= attempt_limit(last):
+        return 'daily_limit'
+    return 'retry_timer'
+
+
+def pause_seconds(event, now, failures):
+    # Short cache only. Revalidate the packet and source after expiry.
+    if event['status']=='generation_failed':
+        return min(3600, 600 * 2**min(3, failures-1))
+    if event['status']=='oversize_deferred' or event.get('defer_reason')=='daily_limit':
+        local=now.astimezone(worker.policy.TZ)
+        midnight=local.replace(hour=0,minute=0,second=0,microsecond=0)+dt.timedelta(days=1)
+        return min(3600, (midnight-local).total_seconds())
+    return 0
+
+
 def process(pid,ref,day,model,cfg,generator,ledger):
     item=packet_for(pid,ref,day,cfg,ledger)
     if not item:
@@ -105,10 +126,17 @@ def process(pid,ref,day,model,cfg,generator,ledger):
             and last.get('error_type') == 'ReviewRejected'):
         return dict(status='oversize_deferred')
     if not worker.policy.eligible(last,worker.policy.now(),attempt_limit(last)):
-        return dict(status='deferred')
+        return dict(status='deferred',defer_reason=defer_reason(last,worker.policy.now()))
     if item[2]['publication_context']['kind']!='bootstrap':
         model=cfg['model']
-    event = worker.review_slot(item,{ref:pid},cfg,model)
+    # Preserve the full first review. Bound repeats on the same rejected snapshot.
+    repeat = bool(last and last.get('error_type')=='ReviewRejected'
+                  and worker.policy.attempts_today(last,worker.policy.now()))
+    token=worker.p.gate.repeat_review.set(repeat)
+    try:
+        event = worker.review_slot(item,{ref:pid},cfg,model)
+    finally:
+        worker.p.gate.repeat_review.reset(token)
     if event.get('reason','').startswith(('完整审核请求含引用定位信息超限','完整审核证据超限')):
         event['size_block'] = review_budget()
     return event
@@ -205,6 +233,8 @@ def serve():
     planning=None
     since_scan=set()
     cooldown={}
+    paused={}
+    failures={}
     with ThreadPoolExecutor(max_workers=len(slots)+1) as pool:
         while True:
             now=worker.policy.now().astimezone(worker.policy.TZ)
@@ -225,7 +255,10 @@ def serve():
                                      and row[-3] not in active and row[-3] not in held]
                     old_tails=tails
                     tails=dict(groups)
-                    queues=partition(groups,recent,archived,held,set(active)|since_scan,rotation,latest)
+                    paused={key:until for key,until in paused.items() if until>time.monotonic()}
+                    waiting={job.sync.patient_log_reference(pid) for pid,days in groups.items()
+                             if days and (job.sync.patient_log_reference(pid),days[0]) in paused}
+                    queues=partition(groups,recent,archived,held,set(active)|since_scan|waiting,rotation,latest)
                     for row in continuations:
                         pid=row[-2]
                         if row[-3] not in since_scan:
@@ -257,7 +290,7 @@ def serve():
                 if event.get('packet_sha256'):
                     worker.save_review_event(ledger,event['packet_sha256'],event,300 if event.get('error_type')=='InternalServerError' else 60)
                 job.audit(out/('events_'+str(now.date())+'.jsonl'),{k:event[k] for k in
-                    ('patient_ref','lane','at','elapsed_s','status','reviewer_model','error_type','packet_sha256') if k in event})
+                    ('patient_ref','lane','at','elapsed_s','status','defer_reason','reviewer_model','error_type','packet_sha256') if k in event})
                 lane_counts=counts.setdefault(lane,{})
                 status=event['status']
                 lane_counts[status]=lane_counts.get(status,0)+1
@@ -267,6 +300,14 @@ def serve():
                 if event.get('error_type')=='RateLimitError':
                     cooldown[slot[1]]=time.monotonic()+60
                 work=working.pop(ref)
+                key=(ref,work[3][0])
+                if status=='generation_failed':
+                    failures[key]=failures.get(key,0)+1
+                else:
+                    failures.pop(key,None)
+                delay=pause_seconds(event,now,failures.get(key,1))
+                if delay:
+                    paused[key]=time.monotonic()+delay
                 tail=enqueue_followup(queues,work,end,status)
                 if tail:
                     tails[work[0]]=tail
@@ -305,7 +346,7 @@ def serve():
                 rotation[ref]=time.time()
                 active[ref]=(pool.submit(process,pid,ref,day,model,cfg,generator,ledger),slot)
                 slots.remove(slot)
-            worker.write(out/'latest.json',dict(started=started,heartbeat=str(now),through=str(end),planning=planning is not None,
+            worker.write(out/'latest.json',dict(started=started,heartbeat=str(now),through=str(end),planning=planning is not None,paused=len(paused),
                 review_chars=worker.p.gate.review_char_limit(),day_limit=limit,day_ceiling=ceiling,priority='recent_30d_full_chart',
                 cohort_start=str(end-dt.timedelta(days=29)) if end else None,
                 next_source={k:str(dt.date.fromordinal(-v[-1][0])) if v else None for k,v in queues.items()},

@@ -133,3 +133,22 @@ def test_split_after_invalid_group_keeps_all_fields(monkeypatch):
     monkeypatch.setattr(sync,'call_json_model',generate)
     cfg=SimpleNamespace(max_input_chars=200000,daily_max_tokens=100)
     assert sync.generate_daily_sections(None,cfg,dt.date.today(),{},[])==dict.fromkeys(keys,'ok')
+
+
+def test_dispatch_backoff():
+    now=dt.datetime(2026,12,26,23,59,tzinfo=service.worker.policy.TZ)
+    assert service.pause_seconds(dict(status='deferred',defer_reason='daily_limit'),now,1)==60
+    assert service.pause_seconds(dict(status='generation_failed'),now,2)==1200
+    assert service.pause_seconds(dict(status='generation_failed'),now,8)==3600
+    assert service.pause_seconds(dict(status='published_verified'),now,1)==0
+    assert service.defer_reason(dict(attempts_today=3,attempt_date='2026-12-26'),now)=='daily_limit'
+
+
+def test_retry_budget_is_scoped(monkeypatch):
+    monkeypatch.setattr(service,'packet_for',lambda *a:(None,None,{'publication_context':{'kind':'daily'}},'hash'))
+    monkeypatch.setattr(service.worker,'review_slot',lambda *a:dict(status='test',limited=service.worker.p.gate.repeat_review.get()))
+    today=service.worker.policy.now().astimezone(service.worker.policy.TZ).date()
+    last=dict(error_type='ReviewRejected',attempt_date=str(today),attempts_today=1)
+    assert service.process('test','test',None,'m',dict(model='m'),None,{'hash':last})['limited']
+    assert not service.worker.p.gate.repeat_review.get()
+    assert not service.process('test','test',None,'m',dict(model='m'),None,{})['limited']
