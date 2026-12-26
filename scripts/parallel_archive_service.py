@@ -104,7 +104,7 @@ def process(pid,ref,day,model,cfg,generator,ledger):
     if (last and last.get('size_block') == review_budget()
             and last.get('error_type') == 'ReviewRejected'):
         return dict(status='oversize_deferred')
-    if not worker.policy.eligible(last,worker.policy.now(),3):
+    if not worker.policy.eligible(last,worker.policy.now(),attempt_limit(last)):
         return dict(status='deferred')
     if item[2]['publication_context']['kind']!='bootstrap':
         model=cfg['model']
@@ -115,7 +115,14 @@ def process(pid,ref,day,model,cfg,generator,ledger):
 
 
 def review_budget():
-    return 'compact-v1:' + os.environ.get('PATIENT_ARCHIVE_REVIEW_MAX_INPUT_CHARS','180000')
+    return 'compact-v2:' + str(worker.p.gate.review_char_limit())
+
+
+def attempt_limit(last):
+    # Only failed gateway calls can get two additional attempts. All holds still apply.
+    if last and last.get('stage')=='model_review' and last.get('error_type')=='InternalServerError':
+        return 5
+    return 3
 
 
 def enqueue_followup(queues, work, end, status):
@@ -248,7 +255,7 @@ def serve():
                 lane,started_at=assigned.pop(ref)
                 event.update(patient_ref=ref,lane=lane,at=str(now),elapsed_s=round(time.monotonic()-started_at,1))
                 if event.get('packet_sha256'):
-                    worker.save_review_event(ledger,event['packet_sha256'],event,60)
+                    worker.save_review_event(ledger,event['packet_sha256'],event,300 if event.get('error_type')=='InternalServerError' else 60)
                 job.audit(out/('events_'+str(now.date())+'.jsonl'),{k:event[k] for k in
                     ('patient_ref','lane','at','elapsed_s','status','reviewer_model','error_type','packet_sha256') if k in event})
                 lane_counts=counts.setdefault(lane,{})
@@ -299,7 +306,7 @@ def serve():
                 active[ref]=(pool.submit(process,pid,ref,day,model,cfg,generator,ledger),slot)
                 slots.remove(slot)
             worker.write(out/'latest.json',dict(started=started,heartbeat=str(now),through=str(end),planning=planning is not None,
-                day_limit=limit,day_ceiling=ceiling,priority='recent_30d_full_chart',
+                review_chars=worker.p.gate.review_char_limit(),day_limit=limit,day_ceiling=ceiling,priority='recent_30d_full_chart',
                 cohort_start=str(end-dt.timedelta(days=29)) if end else None,
                 next_source={k:str(dt.date.fromordinal(-v[-1][0])) if v else None for k,v in queues.items()},
                 active={name:sum(s[0]==name for s in assigned.values()) for name in queues},

@@ -277,6 +277,18 @@ def incremental_evidence(raw_rows, daily_rows, identifiers, previous_summary, da
     return evidence
 
 
+def review_char_limit():
+    return int(os.environ.get('PATIENT_ARCHIVE_REVIEW_MAX_INPUT_CHARS','220000'))
+
+
+def protocol_hint(result):
+    expected = ('verdict','issues','candidate','coverage')
+    missing = [key for key in expected if not isinstance(result,dict) or key not in result]
+    if missing:
+        return '缺少顶层字段 '+','.join(missing)+'。任何结论都必须返回完整候选正文及全部字段的逐项来源引用。'
+    return ''
+
+
 def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publication_context=None, api_review=False,
                       candidate_validator=None, publication_requirements=None,citation_ids=None):
     cfg=review_config()
@@ -293,8 +305,8 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
         if not bound_daily or not path.exists():
             path.write_text(json.dumps(packet,ensure_ascii=False,indent=2,default=str),encoding='utf-8')
         raise ReviewPending('待当前ChatGPT对照原文审核；未发布')
-    encoded=json.dumps({'candidate':candidate,'sources':evidence},ensure_ascii=False)
-    if len(encoded)>int(os.environ.get('PATIENT_ARCHIVE_REVIEW_MAX_INPUT_CHARS','180000')):
+    encoded=json.dumps({'candidate':candidate,'sources':evidence},ensure_ascii=False,separators=(',',':'))
+    if len(encoded)>review_char_limit():
         raise ReviewRejected('完整审核证据超限；待分批审核，未截断也未发布')
     client=http=None
     last_wire=None
@@ -352,12 +364,13 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
             if use_citation_ids:
                 rubric=rubric.replace('每个字段必须给出source_id及原文逐字引用，证明本轮确实检查了这些来源。','每个字段必须选择所提供sources片段的citation_id，独立核对该片段确实支持结论。片段存在不代表支持；生命体征稳定不能支持死亡。sources按原文顺序完整分段，没有删减。不得自行编写引文或猜测编号；同一字段可选多个片段保留上下文和否定、时间、条件。')
                 rubric=rubric.replace('每条只含source_id、quote','每条只含citation_id')
+                rubric+='\n即使是 revise 也不能省略 coverage。请先按 required_coverage_keys 逐项选取真实引用，输出顶层 coverage，再输出 candidate、issues、verdict。严禁猜测引用编号。'
                 contract['coverage_entry']={'citation_id':'C000001'}
                 contract['rules']='Use only citation_id values from provided sources. Each coverage entry has exactly citation_id; do not copy or rewrite quote text. Still audit all clinical claims against complete sources and check selected spans semantically support each field. An approved candidate is identical to input and issues is empty.'
             if use_citation_ids:
                 rubric+='\n仅输出四个顶层键 verdict、issues、candidate、coverage。candidate 的分组与字段名完全沿用输入。coverage 的键为 required_coverage_keys 中的完整字符串，每项为非空数组。即使只改一字也必须用 revise 并给出问题，approved 必须逐字相同且 issues 为空数组。'
             messages=[{'role':'system','content':rubric},{'role':'user','content':json.dumps({'review_phase':phase,'candidate':candidate,'sources':segments if use_citation_ids else evidence,'local_issues':local_gate(candidate)+extra_issues+protocol_feedback,'previous_review_issues':previous_issues,'response_contract':contract,'publication_requirements':publication_requirements or {}},ensure_ascii=False,separators=(',',':'))}]
-            if len(json.dumps(messages,ensure_ascii=False,separators=(',',':')))>int(os.environ.get('PATIENT_ARCHIVE_REVIEW_MAX_INPUT_CHARS','180000')):
+            if len(json.dumps(messages,ensure_ascii=False,separators=(',',':')))>review_char_limit():
                 raise ReviewRejected('完整审核请求含引用定位信息超限；未截断，也未发布')
             try:
                 raw_result=requester(messages)
@@ -379,7 +392,7 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
                     raise
                 trace_dir=Path('output/deepseek_review/traces');trace_dir.mkdir(parents=True,exist_ok=True)
                 (trace_dir/(patient_ref+'_'+source_hash(evidence)[:16]+'_invalid_'+str(_)+'.json')).write_text(json.dumps({'reviewer_model':cfg['model'],'validation_error':str(exc),'response':raw_result},ensure_ascii=False,indent=2),encoding='utf-8')
-                protocol_feedback=[str(exc)+('：按response_contract返回全部字段，coverage每条只含给定citation_id，不要自行抄写或改写引文。' if use_citation_ids else '：严格按照response_contract完整返回全部字段，不得增加字段。quote必须逐字复制sources中连续原文，不得使用省略号、转述或拼接。')]
+                protocol_feedback=[protocol_hint(raw_result)+str(exc)+('：按response_contract返回全部字段，coverage每条只含给定citation_id，不要自行抄写或改写引文。' if use_citation_ids else '：严格按照response_contract完整返回全部字段，不得增加字段。quote必须逐字复制sources中连续原文，不得使用省略号、转述或拼接。')]
                 continue
             protocol_feedback=[]
             previous_issues=result['issues']
@@ -390,6 +403,10 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
                     trace_dir=Path('output/deepseek_review/traces');trace_dir.mkdir(parents=True,exist_ok=True)
                     (trace_dir/(patient_ref+'_'+source_hash(evidence)[:16]+'_publication_invalid_'+str(_)+'.json')).write_text(json.dumps({'validation_errors':issues,'response':result},ensure_ascii=False,indent=2),encoding='utf-8')
                     continue
+            if (cfg.get('backend')=='deepseek_api' and result['verdict']=='approved'
+                    and local_gate(candidate)):
+                protocol_feedback=local_gate(candidate)+['质量门禁未通过，按提示修订后返回完整 revise 和引用，再独立复核。']
+                continue
             rounds.append(result)
             citation_rounds.append(dict(native_result_sha256=source_hash(raw_result),bindings=bindings,**(last_wire or {})))
             if cfg.get('backend')=='deepseek_api':
@@ -399,7 +416,8 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
             if result['verdict']=='approved':
                 if cfg.get('backend')=='deepseek_api' and len(rounds)<2:
                     continue  # A separate request must rereview the unchanged exact body.
-                if local_gate(candidate): raise ReviewRejected('审核模型通过但确定性质量门禁未通过')
+                if local_gate(candidate):
+                    raise ReviewRejected('审核模型通过但确定性质量门禁未通过')
                 receipt={'reviewer_model':cfg['model'],'reviewer_base_url':cfg.get('base_url'),'version':DEEPSEEK_VERSION if cfg.get('backend')=='deepseek_api' else VERSION,'evidence_sha256':source_hash(evidence),
                          'candidate_sha256':source_hash(candidate),'rounds':rounds,
                          'review_scope':(publication_context or {}).get('review_scope','explicit_candidate_fields'),

@@ -103,3 +103,33 @@ def test_only_verified_chart_continues_in_order():
     assert service.enqueue_followup(q,bootstrap,end,'published_verified')==[prior,end]
     assert q['daily'].pop()[-1]==prior
     assert not service.enqueue_followup(q,work,end+dt.timedelta(days=30),'published_verified')
+
+
+def test_gateway_extra_attempts_are_restricted():
+    event=dict(stage='model_review',error_type='InternalServerError')
+    assert service.attempt_limit(event)==5
+    assert service.attempt_limit(dict(event,stage='publication'))==3
+    assert service.attempt_limit(dict(event,error_type='ReviewRejected'))==3
+    assert service.attempt_limit(None)==3
+
+
+def test_shared_review_limit_and_missing_coverage(monkeypatch):
+    gate=service.worker.p.gate
+    monkeypatch.delenv('PATIENT_ARCHIVE_REVIEW_MAX_INPUT_CHARS',raising=False)
+    assert gate.review_char_limit()==220000
+    assert service.review_budget().endswith(':220000')
+    assert 'coverage' in gate.protocol_hint({'issues':[], 'candidate':{}, 'verdict':'revise'})
+
+
+def test_split_after_invalid_group_keeps_all_fields(monkeypatch):
+    from types import SimpleNamespace
+    sync=service.job.sync
+    keys=tuple(sync.DAILY_JSON_KEYS[:2])
+    monkeypatch.setattr(sync,'daily_generation_messages',lambda *a:[(keys,[])])
+    def generate(client,config,messages,fields,*args,**kw):
+        if len(fields)>1:
+            raise sync.ModelOutputError('invalid group')
+        return {fields[0]:'ok'}
+    monkeypatch.setattr(sync,'call_json_model',generate)
+    cfg=SimpleNamespace(max_input_chars=200000,daily_max_tokens=100)
+    assert sync.generate_daily_sections(None,cfg,dt.date.today(),{},[])==dict.fromkeys(keys,'ok')

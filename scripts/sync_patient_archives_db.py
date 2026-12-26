@@ -808,10 +808,20 @@ def daily_generation_messages(target_date, facts, identifiers, max_input_chars):
 
 def generate_daily_sections(client, config, target_date, facts, identifiers):
     sections={}
-    for keys,messages in daily_generation_messages(target_date,facts,identifiers,config.max_input_chars):
-        sections.update(call_json_model(client,config,messages,keys,config.daily_max_tokens,
+    def generate(keys,messages):
+        return call_json_model(client,config,messages,keys,config.daily_max_tokens,
             validator=lambda payload:validate_daily_model_output(
-                payload,target_date,identifiers,source_facts=facts,keys=keys)))
+                payload,target_date,identifiers,source_facts=facts,keys=keys))
+    for keys,messages in daily_generation_messages(target_date,facts,identifiers,config.max_input_chars):
+        try:
+            sections.update(generate(keys,messages))
+        except ModelOutputError:
+            if len(keys)<2:
+                raise
+            # Isolate only the failed group; keep the full source for every field.
+            for key in keys:
+                single=(key,)
+                sections.update(generate(single,build_daily_messages(target_date,facts,identifiers,single)))
     return sections
 
 
