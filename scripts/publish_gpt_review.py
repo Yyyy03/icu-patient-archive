@@ -74,12 +74,21 @@ def verify_native_rounds(packet, original, endpoint):
             request=json.loads(value['messages'][-1]['content'])
             choice=value['response']['choices'][0]
             native=gate.parse_review_response(choice['message']['content'])
-            expanded,selected=gate.source_citations.materialize(native,lookup,sources)
+            expected,round_lookup=segments,lookup
+            layout=binding.get('input_layout')
+            if request.get('input_layout')!=layout or layout not in (None,'daily_without_worksheet_v1'):
+                raise gate.ReviewRejected('审核输入版本不一致')
+            if layout:
+                expected=gate.compact_segments(sources,packet['publication_context'],segments)
+                if not expected:
+                    raise gate.ReviewRejected('无法验证精简审核输入')
+                round_lookup={x['citation_id']:x for x in expected}
+            expanded,selected=gate.source_citations.materialize(native,round_lookup,sources)
             valid=(value['base_url'].rstrip('/')==endpoint
                    and value['parameters']['model']==original['reviewer_model']
                    and (original['reviewer_model'] not in gate.BOOTSTRAP_MODELS
                         or value['response']['model']==original['reviewer_model'])
-                   and request['candidate']==previous and request['sources']==segments
+                   and request['candidate']==previous and request['sources']==expected
                    and choice['finish_reason']=='stop'
                    and gate.source_hash(native)==binding.get('native_result_sha256')
                    and expanded==reviewed and selected==binding.get('bindings'))

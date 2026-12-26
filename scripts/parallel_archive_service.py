@@ -115,7 +115,7 @@ def process(pid,ref,day,model,cfg,generator,ledger):
 
 
 def review_budget():
-    return 'compact-v2:' + str(worker.p.gate.review_char_limit())
+    return 'compact-v3:' + str(worker.p.gate.review_char_limit())
 
 
 def attempt_limit(last):

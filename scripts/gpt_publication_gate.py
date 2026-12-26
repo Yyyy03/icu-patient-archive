@@ -277,6 +277,30 @@ def incremental_evidence(raw_rows, daily_rows, identifiers, previous_summary, da
     return evidence
 
 
+def compact_segments(evidence, context, segments):
+    """Omit only the redundant generation worksheet from a daily review request."""
+    if context.get('kind') != 'daily' or not context.get('source_contract'):
+        return None
+    ids=[x['source_id'] for x in evidence]
+    target='new_daily:'+str(context.get('target_date'))
+    if (len(set(ids))!=len(ids) or ids.count('prepared_day_facts')!=1
+            or target not in ids or not any(i.startswith('raw:') for i in ids)):
+        return None
+    from collections import defaultdict
+    texts=defaultdict(list)
+    kept=[]
+    for part in segments:
+        key=part['original_source_id']
+        if key=='prepared_day_facts':
+            continue
+        texts[key].append(part['text'])
+        kept.append(part)
+    expected={x['source_id']:x['text'] for x in evidence if x['source_id']!='prepared_day_facts'}
+    if {k:''.join(v) for k,v in texts.items()}!=expected:
+        raise ReviewRejected('原始资料或日档未能完整还原')
+    return kept
+
+
 def review_char_limit():
     return int(os.environ.get('PATIENT_ARCHIVE_REVIEW_MAX_INPUT_CHARS','220000'))
 
@@ -306,7 +330,9 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
             path.write_text(json.dumps(packet,ensure_ascii=False,indent=2,default=str),encoding='utf-8')
         raise ReviewPending('待当前ChatGPT对照原文审核；未发布')
     encoded=json.dumps({'candidate':candidate,'sources':evidence},ensure_ascii=False,separators=(',',':'))
-    if len(encoded)>review_char_limit():
+    can_compact = bool((publication_context or {}).get('source_contract') and
+                       cfg.get('backend')=='deepseek_api' and (requester is None or citation_ids))
+    if len(encoded)>review_char_limit() and not can_compact:
         raise ReviewRejected('完整审核证据超限；待分批审核，未截断也未发布')
     client=http=None
     last_wire=None
@@ -370,6 +396,18 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
             if use_citation_ids:
                 rubric+='\n仅输出四个顶层键 verdict、issues、candidate、coverage。candidate 的分组与字段名完全沿用输入。coverage 的键为 required_coverage_keys 中的完整字符串，每项为非空数组。即使只改一字也必须用 revise 并给出问题，approved 必须逐字相同且 issues 为空数组。'
             messages=[{'role':'system','content':rubric},{'role':'user','content':json.dumps({'review_phase':phase,'candidate':candidate,'sources':segments if use_citation_ids else evidence,'local_issues':local_gate(candidate)+extra_issues+protocol_feedback,'previous_review_issues':previous_issues,'response_contract':contract,'publication_requirements':publication_requirements or {}},ensure_ascii=False,separators=(',',':'))}]
+            compact=False
+            round_lookup=lookup
+            if can_compact and use_citation_ids and len(json.dumps(messages,ensure_ascii=False,separators=(',',':')))>review_char_limit():
+                kept=compact_segments(evidence,publication_context,segments)
+                if kept is not None:
+                    payload=json.loads(messages[-1]['content'])
+                    payload['sources']=kept
+                    payload['input_layout']='daily_without_worksheet_v1'
+                    messages[-1]['content']=json.dumps(payload,ensure_ascii=False,separators=(',',':'))
+                    messages[0]['content']+='\n本轮保留完整原始记录与每日草稿，未附重复的预处理工作表。逐项引用原文，不得根据草稿自证。'
+                    round_lookup={x['citation_id']:x for x in kept}
+                    compact=True
             if len(json.dumps(messages,ensure_ascii=False,separators=(',',':')))>review_char_limit():
                 raise ReviewRejected('完整审核请求含引用定位信息超限；未截断，也未发布')
             try:
@@ -382,7 +420,7 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
             try:
                 bindings=[]
                 if use_citation_ids:
-                    try:expanded,bindings=source_citations.materialize(raw_result,lookup,evidence)
+                    try:expanded,bindings=source_citations.materialize(raw_result,round_lookup,evidence)
                     except (ValueError,TypeError) as exc:raise ReviewRejected(str(exc)) from exc
                 else:expanded=raw_result
                 result=check_response(expanded,candidate,evidence)
@@ -409,6 +447,8 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
                 continue
             rounds.append(result)
             citation_rounds.append(dict(native_result_sha256=source_hash(raw_result),bindings=bindings,**(last_wire or {})))
+            if compact:
+                citation_rounds[-1]['input_layout']='daily_without_worksheet_v1'
             if cfg.get('backend')=='deepseek_api':
                 trace_dir=Path('output/deepseek_review/traces');trace_dir.mkdir(parents=True,exist_ok=True)
                 (trace_dir/(patient_ref+'_'+source_hash(evidence)[:16]+'.json')).write_text(json.dumps({'reviewer_model':cfg['model'],'rounds':rounds},ensure_ascii=False,indent=2),encoding='utf-8')
