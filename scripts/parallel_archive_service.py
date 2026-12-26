@@ -196,6 +196,23 @@ def adjust_limit(limit, ceiling, error, status, now, last_change):
     return limit, last_change
 
 
+def initial_limit(ledger, now, ceiling):
+    """Avoid a full burst immediately after a gateway outage."""
+    recent=[]
+    for entry in ledger.values():
+        if entry.get('lane') not in ('daily','history'):
+            continue
+        try:
+            stamp=dt.datetime.fromisoformat(entry['last_attempt_at'])
+            if 0 <= (now-stamp).total_seconds() <= 3600:
+                recent.append((stamp,entry.get('error_type')))
+        except (KeyError,TypeError,ValueError):
+            continue
+    sample=sorted(recent,key=lambda pair:pair[0],reverse=True)[:16]
+    errors=sum(err in ('InternalServerError','APITimeoutError','RateLimitError') for _,err in sample)
+    return min(8,ceiling) if errors>=4 and errors*2>=len(sample) else ceiling
+
+
 def serve():
     cfg=worker.p.gate.review_config()
     if cfg.get('backend')!='deepseek_api':
@@ -214,7 +231,7 @@ def serve():
     active={}
     counts={}
     ceiling=max(10,min(24,int(os.getenv('PATIENT_ARCHIVE_DAY_SLOTS','16'))))
-    limit=ceiling
+    limit=initial_limit(ledger,worker.policy.now(),ceiling)
     last_change=float('-inf')
     slots=[('daily',cfg['model']),('history',cfg['model'])]*5
     slots += [('history',cfg['model'])]*(ceiling-10)

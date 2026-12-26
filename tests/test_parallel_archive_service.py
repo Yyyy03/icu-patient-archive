@@ -199,3 +199,13 @@ def test_retry_timeout_does_not_extend_first_request():
     result=service.job.sync.call_json_model(client,config,[],['value'],100)
     assert result=={'value':'ok'}
     assert len(calls)==2 and 'timeout' not in calls[0] and calls[1]['timeout']==480
+
+
+def test_restart_after_gateway_outage():
+    now=service.worker.policy.now()
+    events={i:dict(lane='daily',error_type='InternalServerError',last_attempt_at=now.isoformat()) for i in range(5)}
+    assert service.initial_limit(events,now,16)==8
+    assert service.initial_limit(events,now+dt.timedelta(hours=2),16)==16
+    for event in events.values():
+        event['error_type']='ReviewRejected'
+    assert service.initial_limit(events,now,16)==16
