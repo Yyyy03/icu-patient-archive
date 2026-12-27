@@ -186,13 +186,20 @@ def choose_lane(preferred, queues):
     return None
 
 
+def dispatch_lane(preferred,queues,assigned):
+    if (preferred!='first' and queues['history']
+            and not any(lane=='history' for lane,_ in assigned.values())):
+        return 'history'
+    return choose_lane(preferred,queues)
+
+
 def adjust_limit(limit, ceiling, error, status, now, last_change):
-    if error in ('InternalServerError','APITimeoutError') and now-last_change >= 120 and limit>4:
-        return max(4,limit-2),now
+    if error in ('InternalServerError','APITimeoutError') and now-last_change >= 120 and limit>6:
+        return max(6,limit-2),now
     if error == 'RateLimitError' and now-last_change >= 30:
         return max(4, limit-3), now
     if status == 'published_verified' and now-last_change >= 120 and limit < ceiling:
-        return limit+1, now
+        return min(ceiling,max(6,limit+1)), now
     return limit, last_change
 
 
@@ -210,7 +217,7 @@ def initial_limit(ledger, now, ceiling):
             continue
     sample=sorted(recent,key=lambda pair:pair[0],reverse=True)[:16]
     errors=sum(err in ('InternalServerError','APITimeoutError','RateLimitError') for _,err in sample)
-    return min(ceiling,4 if errors>=4 and errors*2>=len(sample) else 6)
+    return min(ceiling,6 if errors>=4 and errors*2>=len(sample) else 8)
 
 
 def serve():
@@ -230,7 +237,7 @@ def serve():
     rotation=json.loads(rotation_path.read_text('utf8')) if rotation_path.exists() else {}
     active={}
     counts={}
-    ceiling=max(4,min(16,int(os.getenv('PATIENT_ARCHIVE_DAY_SLOTS','16'))))
+    ceiling=max(4,min(8,int(os.getenv('PATIENT_ARCHIVE_DAY_SLOTS','16'))))
     limit=initial_limit(ledger,worker.policy.now(),ceiling)
     last_change=time.monotonic()-120
     slots=[('daily' if i%2==0 else 'history',cfg['model']) for i in range(ceiling)]
@@ -347,7 +354,7 @@ def serve():
                 ((ceiling+1)//2 if slot[0]=='daily' else ceiling//2)) if slot[0]!='first' else 0)
             for slot in list(slots):
                 preferred,model=slot
-                lane=choose_lane(preferred,queues)
+                lane=dispatch_lane(preferred,queues,assigned)
                 if lane != 'first' and sum(v[0]!='first' for v in assigned.values())>=limit:
                     continue
                 if fatal or not lane or cooldown.get(model,0)>time.monotonic():

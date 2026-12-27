@@ -21,16 +21,16 @@ def test_gateway_short_requests_do_not_wait_for_long_ones():
     def slow(**kwargs):
         with lock:
             active.append(1)
-            if len(active)==3:
+            if len(active)==5:
                 ready.set()
         assert release.wait(5)
-    with ThreadPoolExecutor(5) as pool:
-        jobs=[pool.submit(gate.gateway_request,slow,[dict(content='x'*100000)],{}) for _ in range(4)]
+    with ThreadPoolExecutor(7) as pool:
+        jobs=[pool.submit(gate.gateway_request,slow,[dict(content='x'*100000)],{}) for _ in range(6)]
         try:
             assert ready.wait(3)
             short=pool.submit(gate.gateway_request,lambda **kw:'ok',[dict(content='x')],{})
             assert short.result(timeout=2)=='ok'
-            assert len(active)==3
+            assert len(active)==5
         finally:
             release.set()
         for job in jobs:
@@ -73,3 +73,13 @@ def test_only_verified_edits_resume_after_gateway_failure(tmp_path,monkeypatch,t
     assert [r['verdict'] for r in receipt['rounds']]==['revise','approved']
     assert len({r['native_wire_file'] for r in receipt['citation_rounds']})==2
     assert not list(Path('output/deepseek_review/resume').glob('*.json'))
+
+
+def test_review_length_feedback_matches_gate():
+    draft={'chapter5':dict(post_transfer_condition='a'*1801,transfer_exam_results='b'*1602)}
+    assert gate.local_gate(draft)==['narrative_too_long','exams_too_long']
+    hint=gate.length_guidance(draft,{})
+    assert '超出1字符' in hint and '超出2字符' in hint
+    draft['chapter5']['post_transfer_condition']='2026-12-01：记录\n'*14+'a'*1801
+    assert gate.local_gate(draft)==[]
+    assert '超出' not in gate.length_guidance(draft,{})

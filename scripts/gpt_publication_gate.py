@@ -166,16 +166,42 @@ def check_response(payload, candidate, evidence):
     return payload
 
 
-def local_gate(candidate):
+def chapter_lengths(candidate):
     chapter = candidate['chapter5']
     condition = chapter['post_transfer_condition']
     lines = [x.strip() for x in condition.splitlines() if x.strip()]
     narrative = '\n'.join(x for x in lines if not re.match(r'^\d{4}-\d{2}-\d{2}[:：]',x))
     day_count = sum(bool(re.match(r'^\d{4}-\d{2}-\d{2}[:：]',x)) for x in lines)
+    return lines,day_count,len(narrative),len(chapter['transfer_exam_results'])
+
+
+def chapter_limits(days):
+    return (2600,2000) if days>=14 else (1800,1600)
+
+
+def length_guidance(candidate,requirements):
+    _,days,narrative,exams=chapter_lengths(candidate)
+    dates=(requirements or {}).get('expected_archive_dates')
+    trend_max,exam_max=chapter_limits(len(dates) if dates else days)
+    details=[]
+    for name,size,limit in [('病情发展趋势（含行首，不含逐日行）',narrative,trend_max),
+                            ('transfer_exam_results',exams,exam_max)]:
+        note=f'{name}上限{limit}字符，当前{size}字符'
+        if size>limit:
+            note+=f'，超出{size-limit}字符。合并重复叙述，精简至上限内，禁止截断或删除关键事实'
+        details.append(note)
+    return '。'.join(details)+'。保留重要异常及其标本、时间、单位与变化，保留重大事件和去向。'
+
+
+def local_gate(candidate):
+    chapter=candidate['chapter5']
+    condition=chapter['post_transfer_condition']
+    lines,days,narrative,exams=chapter_lengths(candidate)
+    trend_max,exam_max=chapter_limits(days)
     problems=[]
     if re.search(r'重点问题\s*[:：]|趋于仍需严密监护|头颅CT示两肺',condition): problems.append('known_language_or_anatomy_error')
-    if len(narrative)>(2600 if day_count>=14 else 1800): problems.append('narrative_too_long')
-    if len(chapter['transfer_exam_results'])>(2000 if day_count>=14 else 1600): problems.append('exams_too_long')
+    if narrative>trend_max: problems.append('narrative_too_long')
+    if exams>exam_max: problems.append('exams_too_long')
     if chapter['transfer_exam_results'].lstrip().startswith('护理单首组'): problems.append('legacy_exam_template')
     dated=[line for line in lines if re.match(r'^\d{4}-\d{2}-\d{2}[:：]',line)]
     for line in dated[:-1]:
@@ -318,8 +344,8 @@ def protocol_hint(result):
     return ''
 
 
-# Reserve capacity for short requests even at the minimum dispatch limit.
-_LONG_REVIEWS = BoundedSemaphore(3)
+# Reserve capacity for short requests at the routine six-slot dispatch limit.
+_LONG_REVIEWS = BoundedSemaphore(5)
 
 
 def gateway_request(create, messages, parameters):
@@ -463,6 +489,8 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
             if (publication_context or {}).get('source_contract'):
                 rubric+='\n先逐断言检查所选原始片段能否同时支持项目、值、单位、标本、时间及执行状态；缺一项就补充对应片段或待核，再从全部原文查遗漏。prepared_day_facts及new_daily仅用于定位，不独立证明新增医学事实。'
             if use_citation_ids and (publication_context or {}).get('kind')=='daily':
+                rubric+='\n'+length_guidance(candidate,publication_requirements)
+                rubric+='\n逐项查证不等于逐项抄录。检查结果按临床重要性归纳，避免把逐日监测和重复正常值整段搬入检查栏。保留重要阳性、关键阴性、显著变化和决定治疗的检查；若无法兼顾关键事实和长度限制，明确阻断，不得硬删。'
                 rubric+='\n首次检查时一次列全可证实的问题并在同一稿修正。复核时对照当前稿逐项核实，已修正的问题不要重复修改。修订仅改动有错误或重要遗漏的内容，保留其余原文。逐日行保持简明，末行必须为病情发展趋势。证据不足不得批准。'
                 rubric+='\nissues只列当前稿中有证据的具体错误、重要遗漏或未解决冲突，每项写明字段和依据。已核实正确、保留不变的事实只在coverage举证，不列入issues。上一轮问题仅供核对，不能照抄为本轮问题。revise必须针对问题实质修正正文；无法据原文解决的关键冲突须blocked。所有判断均以本轮完整证据为准。'
             phase='independent_exact_draft_recheck' if rounds else 'independent_assessment_and_revision'
@@ -515,6 +543,11 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
                 continue
             protocol_feedback=[]
             previous_issues=result['issues']
+            if use_citation_ids and (publication_context or {}).get('kind')=='daily':
+                # Keep the issue history in the receipt, not as findings on a different draft.
+                previous_issues=[]
+                if result['verdict']=='revise' and result['candidate']==candidate:
+                    protocol_feedback=['修订稿与输入逐字相同。请对照原始证据重新判断，存在错误须实际改正；关键冲突无法核实须blocked。禁止为改变措辞而修订。']
             if result['verdict']=='approved' and candidate_validator:
                 issues=candidate_validator(result['candidate'])
                 if issues:

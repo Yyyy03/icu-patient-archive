@@ -182,7 +182,7 @@ def test_gateway_backpressure_and_recovery():
     assert f(16,16,'InternalServerError','held_or_failed',200,0)==(14,200)
     assert f(14,16,'InternalServerError','held_or_failed',201,200)==(14,200)
     assert f(8,16,'APITimeoutError','held_or_failed',400,200)==(6,400)
-    assert f(5,16,'InternalServerError','held_or_failed',600,400)==(4,600)
+    assert f(6,16,'InternalServerError','held_or_failed',600,400)==(6,400)
     assert f(14,16,None,'published_verified',400,200)==(15,400)
 
 
@@ -205,8 +205,17 @@ def test_retry_timeout_does_not_extend_first_request():
 def test_restart_after_gateway_outage():
     now=service.worker.policy.now()
     events={i:dict(lane='daily',error_type='InternalServerError',last_attempt_at=now.isoformat()) for i in range(5)}
-    assert service.initial_limit(events,now,16)==4
-    assert service.initial_limit(events,now+dt.timedelta(hours=2),16)==6
+    assert service.initial_limit(events,now,16)==6
+    assert service.initial_limit(events,now+dt.timedelta(hours=2),16)==8
     for event in events.values():
         event['error_type']='ReviewRejected'
-    assert service.initial_limit(events,now,16)==6
+    assert service.initial_limit(events,now,16)==8
+
+
+def test_reserve_history_without_using_bootstrap_slots():
+    queues=dict(history=[(-1,)],daily=[(-3,)],first=[])
+    assert service.dispatch_lane('daily',queues,{})=='history'
+    assert service.dispatch_lane('history',queues,{'r':('history',0)})=='daily'
+    assert service.dispatch_lane('first',queues,{}) is None
+    assert service.adjust_limit(6,8,'RateLimitError','held_or_failed',200,0)==(4,200)
+    assert service.adjust_limit(4,8,None,'published_verified',400,200)==(6,400)
