@@ -5,6 +5,10 @@ import datetime as dt
 import hashlib
 import json
 import os
+import random
+import time
+from contextlib import nullcontext
+from threading import BoundedSemaphore
 from pathlib import Path
 import re
 from functools import lru_cache
@@ -314,6 +318,61 @@ def protocol_hint(result):
     return ''
 
 
+# Reserve capacity for short requests even at the minimum dispatch limit.
+_LONG_REVIEWS = BoundedSemaphore(3)
+
+
+def gateway_request(create, messages, parameters):
+    from openai import InternalServerError
+    long = sum(len(m['content']) for m in messages) >= 100000
+    for attempt in range(2):
+        try:
+            with (_LONG_REVIEWS if long else nullcontext()):
+                return create(messages=messages, **parameters)
+        except InternalServerError as exc:
+            if attempt or exc.status_code not in (500,502,503,504):
+                raise
+            # Do not occupy a long-request slot while waiting to retry.
+            time.sleep(random.uniform(4,12))
+
+
+def resume_revision(binding, messages, parameters, endpoint):
+    """Replay only a non-approving edit. Normal evidence checks still run."""
+    try:
+        root=Path('output/deepseek_review/wire').resolve()
+        path=Path(binding['native_wire_file']).resolve()
+        if path.parent!=root:
+            return None
+        data=path.read_bytes()
+        if hashlib.sha256(data).hexdigest()!=binding['native_wire_sha256']:
+            return None
+        wire=json.loads(data)
+        choice=wire['response']['choices'][0]
+        if (wire['messages']!=messages or wire['parameters']!=parameters
+                or wire['base_url']!=endpoint or choice['finish_reason']!='stop'
+                or choice['message'].get('refusal')):
+            return None
+        result=parse_review_response(choice['message']['content'])
+        if result.get('verdict')=='revise' and source_hash(result)==binding['native_result_sha256']:
+            return result
+    except (OSError,KeyError,IndexError,ValueError,TypeError,AttributeError,ReviewRejected):
+        pass
+    return None
+
+
+def take_checkpoint(path):
+    if path is None or not path.is_file():
+        return []
+    try:
+        entries=json.loads(path.read_text('utf8'))
+        path.unlink()
+        if isinstance(entries,list) and len(entries)<=16 and all(isinstance(x,dict) for x in entries):
+            return entries
+    except (OSError,ValueError):
+        pass
+    return []
+
+
 def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publication_context=None, api_review=False,
                       candidate_validator=None, publication_requirements=None,citation_ids=None):
     cfg=review_config()
@@ -345,21 +404,36 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
         timeout=httpx.Timeout(600 if (publication_context or {}).get('kind')=='daily' else 300,connect=20)
         http=httpx.Client(trust_env=False,timeout=timeout)
         client=OpenAI(base_url=cfg['base_url'],api_key=cfg['api_key'],http_client=http,max_retries=0,timeout=timeout)
+        checkpoint=None
+        if can_compact and publication_context.get('kind')=='daily':
+            key=source_hash([patient_ref,candidate,evidence,publication_context,publication_requirements,
+                             cfg['base_url'],review_request_parameters(cfg)])
+            checkpoint=Path('output/deepseek_review/resume')/(key+'.json')
+        saved=take_checkpoint(checkpoint)
         wire_index=0
         def requester(messages):
             nonlocal wire_index,last_wire
             parameters=review_request_parameters(cfg)
-            from openai import InternalServerError
+            from openai import APIConnectionError, InternalServerError, RateLimitError
+            if saved:
+                binding=saved.pop(0)
+                cached=resume_revision(binding,messages,parameters,cfg['base_url'])
+                if cached is not None:
+                    last_wire={k:binding[k] for k in ('native_wire_file','native_wire_sha256')}
+                    return cached
+                saved.clear()
             try:
-                import time
-                sent=time.monotonic()
-                response=client.chat.completions.create(messages=messages,**parameters)
-            except InternalServerError as exc:
-                # Retry only this failed review call, never a publication.
-                if exc.status_code not in (500,502,503,504) or (wire_index==0 and (exc.status_code==504 or time.monotonic()-sent>=120)):
-                    raise
-                time.sleep(3)
-                response=client.chat.completions.create(messages=messages,**parameters)
+                response=gateway_request(client.chat.completions.create,messages,parameters)
+            except (APIConnectionError,InternalServerError,RateLimitError):
+                if checkpoint and rounds and all(r['verdict']=='revise' for r in rounds):
+                    try:
+                        checkpoint.parent.mkdir(parents=True,exist_ok=True)
+                        tmp=checkpoint.with_suffix('.tmp')
+                        tmp.write_text(json.dumps(citation_rounds),encoding='utf8')
+                        tmp.replace(checkpoint)
+                    except OSError:
+                        pass  # Preserve the transport exception; restart from scratch.
+                raise
             if cfg.get('backend')=='deepseek_api':
                 wire_index+=1
                 wire_dir=Path('output/deepseek_review/wire');wire_dir.mkdir(parents=True,exist_ok=True)
