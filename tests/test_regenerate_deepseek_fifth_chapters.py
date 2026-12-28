@@ -93,7 +93,7 @@ def test_validate_model_result_allows_bare_laboratory_range():
 
 
 def test_default_model_is_the_blind_comparison_model():
-    assert module.DEFAULT_MODEL == "DeepSeek-V4-Flash"
+    assert module.DEFAULT_MODEL == "DeepSeek-V4.1-Flash"
     assert module.DEFAULT_MODEL == module.blind.DEFAULT_MODEL
 
 

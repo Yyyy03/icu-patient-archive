@@ -55,7 +55,7 @@ DEFAULT_SOURCE_ROOT = Path(
     "semantic_no_first_day_patient_info/修复后Word"
 )
 DEFAULT_OUTPUT_ROOT = Path("output/patient_archives_deepseek_chapter5_20260914")
-DEFAULT_MODEL = "DeepSeek-V4-Flash"
+DEFAULT_MODEL = "DeepSeek-V4.1-Flash"
 DEFAULT_WORKERS = 16
 DEFAULT_MAX_INPUT_CHARS = 24_000
 DEFAULT_MAX_TOKENS = 8192

@@ -156,13 +156,15 @@ def load_model_config() -> ModelConfig:
     model = (
         os.environ.get("PATIENT_ARCHIVE_LLM_MODEL")
         or os.environ.get("OPENAI_MODEL")
-        or "DeepSeek-V4-Flash"
+        or publication_gate.SEU_PRIMARY
     ).strip()
     missing = []
     if not base_url:
         missing.append("PATIENT_ARCHIVE_LLM_BASE_URL（或 OPENAI_BASE_URL）")
     if not api_key:
         missing.append("PATIENT_ARCHIVE_LLM_API_KEY（或 OPENAI_API_KEY）")
+    if model.casefold()=="deepseek-v4-flash":
+        raise SyncError("已停用旧版模型，请使用 DeepSeek-V4.1-Flash")
     if not model:
         missing.append("PATIENT_ARCHIVE_LLM_MODEL（或 OPENAI_MODEL）")
     if missing:
@@ -277,6 +279,17 @@ def daily_generation_configuration(config: ModelConfig) -> str:
         "request_attempts":config.max_retries,
         "retry_feedback_version":"validator-feedback-v2",
     })
+
+
+def reusable_generation_hashes(config: ModelConfig) -> frozenset[str]:
+    """Reuse only complete pre-upgrade drafts with the same non-budget settings."""
+    hashes = {daily_generation_configuration(config)}
+    if (config.base_url.rstrip("/") == publication_gate.SEU_ENDPOINT
+            and config.model == publication_gate.SEU_PRIMARY
+            and config.daily_max_tokens == config.summary_max_tokens == publication_gate.SEU_OUTPUT_TOKENS):
+        old = replace(config, daily_max_tokens=16384, summary_max_tokens=16384)
+        hashes.add(daily_generation_configuration(old))
+    return frozenset(hashes)
 
 
 def patient_log_reference(patient_id: str) -> str:
@@ -2070,9 +2083,9 @@ def _should_try_fallback_model(exc: Exception, config: ModelConfig) -> bool:
 
 def _fallback_model_config(config: ModelConfig) -> ModelConfig | None:
     fallback = os.environ.get(
-        "PATIENT_ARCHIVE_LLM_FALLBACK_MODEL", "DeepSeek-V4-Flash"
+        "PATIENT_ARCHIVE_LLM_FALLBACK_MODEL", publication_gate.SEU_PRIMARY
     ).strip()
-    if not fallback or fallback.casefold() == config.model.casefold():
+    if not fallback or fallback.casefold() in ("deepseek-v4-flash", config.model.casefold()):
         return None
     return replace(config, model=fallback)
 

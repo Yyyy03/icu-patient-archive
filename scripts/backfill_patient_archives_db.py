@@ -92,6 +92,8 @@ def configure():
                 key, value = line.split("=", 1)
                 os.environ.setdefault(key.strip(), value.strip())
     cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8-sig"))
+    endpoint = os.environ.get("PATIENT_ARCHIVE_LLM_BASE_URL",cfg["base_url"]).rstrip("/")
+    tokens = str(sync.publication_gate.SEU_OUTPUT_TOKENS if endpoint == sync.publication_gate.SEU_ENDPOINT else 16384)
     for key, value in {
         "PATIENT_ARCHIVE_LLM_BASE_URL": cfg["base_url"],
         "PATIENT_ARCHIVE_LLM_API_KEY": cfg["api_key"],
@@ -100,8 +102,8 @@ def configure():
         "PATIENT_ARCHIVE_LLM_FALLBACK_MODEL": cfg["model"],
         "PATIENT_ARCHIVE_LLM_TIMEOUT": "300",
         "PATIENT_ARCHIVE_LLM_RETRIES": "2",
-        "PATIENT_ARCHIVE_DAILY_MAX_TOKENS": "16384",
-        "PATIENT_ARCHIVE_SUMMARY_MAX_TOKENS": "16384",
+        "PATIENT_ARCHIVE_DAILY_MAX_TOKENS": tokens,
+        "PATIENT_ARCHIVE_SUMMARY_MAX_TOKENS": tokens,
         "PATIENT_ARCHIVE_LLM_MAX_INPUT_CHARS": "200000",
         "PATIENT_ARCHIVE_SUMMARY_MAX_DAYS_PER_BATCH": "8",
         "PATIENT_ARCHIVE_DOCX_ROOT": "output/patient_archives_deepseek_chapter5_qc_with_daily_20260919",
@@ -196,7 +198,7 @@ def reuse_pending_review(connection, patient_id, day, raw, existing, config=None
                 continue
             if (config is not None and context["kind"] == "daily"
                     and (context.get("source_contract") != sync.DAILY_SOURCE_CONTRACT
-                         or context.get("generation_configuration_sha256") != sync.daily_generation_configuration(config))):
+                         or context.get("generation_configuration_sha256") not in sync.reusable_generation_hashes(config))):
                 continue
             source = next(s["text"] for s in packet["sources"]
                           if s["source_id"] == "new_daily:" + day.isoformat())

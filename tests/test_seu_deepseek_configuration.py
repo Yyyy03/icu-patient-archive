@@ -11,8 +11,8 @@ import publish_gpt_review as publisher
 @pytest.mark.parametrize('endpoint,model,accepted',[
     ('https://openapi.seu.edu.cn/v1','DeepSeek-V4.1-Flash',True),
     ('https://api.deepseek.com/v1','DeepSeek-V4.1-Flash',False),
-    ('https://openapi.seu.edu.cn/v1','DeepSeek-V4-Flash',True),
-    ('https://openapi.seu.edu.cn/v1/','DeepSeek-V4-Flash',True),
+    ('https://openapi.seu.edu.cn/v1','DeepSeek-V4-Flash',False),
+    ('https://openapi.seu.edu.cn/v1/','DeepSeek-V4-Flash',False),
     ('https://openapi.seu.edu.cn/v1','deepseekv4-flash',False),
     ('https://openapi.seu.edu.cn/v1','deepseek-v4-pro',False),
     ('https://api.deepseek.com/v1','deepseekv4-flash',False),
@@ -61,7 +61,8 @@ def test_gateway_model_is_subject_to_deepseek_origin_check(monkeypatch):
 
 
 def test_gateway_review_uses_its_supported_reasoning_parameter():
-    parameters=gate.review_request_parameters({'backend':'deepseek_api','base_url':'https://openapi.seu.edu.cn/v1','model':'DeepSeek-V4-Flash'})
+    parameters=gate.review_request_parameters({'backend':'deepseek_api','base_url':'https://openapi.seu.edu.cn/v1','model':'DeepSeek-V4.1-Flash'})
+    assert parameters['max_tokens']==32768
     assert parameters['reasoning_effort']=='none'
     assert 'extra_body' not in parameters
     assert parameters['response_format']=={'type':'json_object'}

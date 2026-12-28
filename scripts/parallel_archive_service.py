@@ -77,7 +77,7 @@ def packet_for(pid, ref, day, cfg, ledger):
                 or packet.get('version')!=worker.p.gate.VERSION):
             continue
         if ctx['kind']=='daily' and (ctx.get('source_contract')!=job.sync.DAILY_SOURCE_CONTRACT or
-                ctx.get('generation_configuration_sha256')!=cfg['generator_settings_sha256']):
+                ctx.get('generation_configuration_sha256') not in cfg['reusable_generation_hashes']):
             continue
         c = job.db.connect_database()
         try:
@@ -153,7 +153,7 @@ def attempt_limit(last):
     return 3
 
 
-def enqueue_followup(queues, work, end, status):
+def enqueue_followup(queues, work, end, status, rotation=None):
     pid, ref, newest, remaining, was_new = work
     if status != 'published_verified' or not remaining or not end:
         return
@@ -164,6 +164,10 @@ def enqueue_followup(queues, work, end, status):
     if not tail:
         return
     lane = 'daily' if newest >= end-dt.timedelta(days=6) else 'history'
+    # Preserve the in-progress chart's tie-break across a queue refresh.
+    # The next dispatch consumes this marker by recording the dispatch time.
+    if rotation is not None:
+        rotation[ref]=-1
     queues[lane].append((-newest.toordinal(), -1, False, len(tail),
                          -tail[0].toordinal(), ref, pid, tail[0]))
     queues[lane].sort(reverse=True)
@@ -225,7 +229,7 @@ def serve():
     if cfg.get('backend')!='deepseek_api':
         raise RuntimeError('Independent review is required')
     generator=job.sync.load_model_config()
-    cfg['generator_settings_sha256']=job.sync.daily_generation_configuration(generator)
+    cfg['reusable_generation_hashes']=job.sync.reusable_generation_hashes(generator)
     c=job.db.connect_database()
     try:
         worker.p.gate.install_database_guard(c)
@@ -248,6 +252,7 @@ def serve():
         slots += [('first','glm5.3-flash')]*6+[('first','qwen4-35b-a3b')]*1
     else:
         slots += [('first',cfg['model'])]*2
+    review_models=sorted({model for _,model in slots})
     next_plan=0
     end=None
     signal=None
@@ -333,7 +338,7 @@ def serve():
                 delay=pause_seconds(event,now,failures.get(key,1))
                 if delay:
                     paused[key]=time.monotonic()+delay
-                tail=enqueue_followup(queues,work,end,status)
+                tail=enqueue_followup(queues,work,end,status,rotation)
                 if tail:
                     tails[work[0]]=tail
                     archived.setdefault(work[0],set()).add(work[3][0])
@@ -343,6 +348,7 @@ def serve():
                 raise RuntimeError('Review configuration failed')
             if (out/'drain.flag').exists():
                 if not active:
+                    worker.write(rotation_path,rotation)
                     return
                 worker.write(out/'latest.json',dict(started=started,heartbeat=str(now),through=str(end),
                     draining=True,active={name:sum(v[0]==name for v in assigned.values()) for name in queues},
@@ -372,6 +378,8 @@ def serve():
                 active[ref]=(pool.submit(process,pid,ref,day,model,cfg,generator,ledger),slot)
                 slots.remove(slot)
             worker.write(out/'latest.json',dict(started=started,heartbeat=str(now),through=str(end),planning=planning is not None,paused=len(paused),
+                review_models=review_models,output_tokens=dict(daily=generator.daily_max_tokens,
+                    chapter=generator.summary_max_tokens,review=worker.p.gate.review_request_parameters(cfg)['max_tokens']),
                 review_chars=worker.p.gate.review_char_limit(),day_limit=limit,day_ceiling=ceiling,priority='recent_30d_full_chart',
                 cohort_start=str(end-dt.timedelta(days=29)) if end else None,
                 next_source={k:str(dt.date.fromordinal(-v[-1][0])) if v else None for k,v in queues.items()},

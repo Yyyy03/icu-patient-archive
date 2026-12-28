@@ -328,7 +328,7 @@ def review_batch(cfg, ledger, args, report, deadline):
                 if (context['kind']=='daily'
                     and cfg.get('base_url','').rstrip('/')=='https://openapi.seu.edu.cn/v1'
                     and (context.get('source_contract')!=p.sync.DAILY_SOURCE_CONTRACT
-                         or context.get('generation_configuration_sha256')!=cfg.get('generator_settings_sha256'))):
+                         or context.get('generation_configuration_sha256') not in cfg.get('reusable_generation_hashes',()))):
                     continue  # Backfill will stage this date under the current source contract.
                 target=context.get('target_date') or max(context.get('review_dates') or ['0001-01-01'])
                 if target>report.get('through_date','9999-12-31'):continue
@@ -443,7 +443,7 @@ def main(argv=None):
     os.chdir(ROOT); p.settings.configure()
     cfg = p.gate.review_config()
     if cfg.get('base_url','').rstrip('/')=='https://openapi.seu.edu.cn/v1':
-        cfg['generator_settings_sha256']=p.sync.daily_generation_configuration(p.sync.load_model_config())
+        cfg['reusable_generation_hashes']=p.sync.reusable_generation_hashes(p.sync.load_model_config())
     if cfg.get('backend') != 'deepseek_api':
         raise SystemExit('DeepSeek configuration required; no GPT fallback.')
     OUT.mkdir(parents=True, exist_ok=True)

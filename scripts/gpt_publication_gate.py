@@ -16,10 +16,13 @@ import exact_source_citations as source_citations
 
 VERSION = 'chapter5-independent-gpt-v1'  # Legacy packet format retained.
 DEEPSEEK_VERSION = 'chapter5-independent-deepseek-v1'
+SEU_ENDPOINT = 'https://openapi.seu.edu.cn/v1'
+SEU_PRIMARY = 'DeepSeek-V4.1-Flash'
+SEU_OUTPUT_TOKENS = 32768
 DEEPSEEK_ENDPOINT_MODELS = {
     'https://api.deepseek.com': frozenset({'deepseek-flash','deepseek-v4-pro'}),
     'https://api.deepseek.com/v1': frozenset({'deepseek-flash','deepseek-v4-pro'}),
-    'https://openapi.seu.edu.cn/v1': frozenset({'DeepSeek-V4-Flash','DeepSeek-V4.1-Flash'}),
+    SEU_ENDPOINT: frozenset({SEU_PRIMARY}),
 }
 from contextvars import ContextVar
 BOOTSTRAP_MODELS = ('glm5.3-flash','qwen4-35b-a3b')
@@ -31,7 +34,8 @@ def review_origin(model):
     return 'seu_api' if model in BOOTSTRAP_MODELS else 'deepseek_api'
 
 
-DEEPSEEK_MODELS = frozenset().union(*DEEPSEEK_ENDPOINT_MODELS.values(), BOOTSTRAP_MODELS)
+# Historical receipts remain readable; new requests use the active allowlist above.
+DEEPSEEK_MODELS = frozenset({'DeepSeek-V4-Flash'}).union(*DEEPSEEK_ENDPOINT_MODELS.values(), BOOTSTRAP_MODELS)
 FIELDS = ('first_section_type', 'transfer_before_or_reason', 'post_transfer_condition', 'transfer_exam_results')
 DAILY_FIELDS = ('orders_execution','rounds_record','progress_record','abnormal_labs_summary','monitoring_data')
 TABLE = 'icu_gpt_publication_review'
@@ -87,6 +91,7 @@ def review_request_parameters(config):
     parameters=dict(model=config['model'],response_format={'type':'json_object'},max_tokens=16384)
     if config.get('backend')=='deepseek_api':
         if config.get('base_url','').rstrip('/')=='https://openapi.seu.edu.cn/v1':
+            parameters['max_tokens']=SEU_OUTPUT_TOKENS
             parameters['reasoning_effort']='none'
         else:
             parameters['extra_body']={'thinking':{'type':'disabled'}}

@@ -23,7 +23,7 @@ CONFIG_PATH = Path.cwd() / "config.json"
 POST_TRANSFER_LABEL = "转入后病情"
 TREND_LABEL = "病情发展趋势："
 EXAM_LABEL = "重要检查结果："
-DEFAULT_MODEL = "DeepSeek-V4-Flash"
+DEFAULT_MODEL = "DeepSeek-V4.1-Flash"
 DEFAULT_MAX_TOKENS = 65536
 DEFAULT_MAX_INPUT_CHARS = 40000
 

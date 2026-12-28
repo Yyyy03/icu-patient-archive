@@ -42,7 +42,7 @@ DEFAULT_SOURCE_DIR = Path(
     "semantic_no_first_day_patient_info/修复后Word"
 )
 DEFAULT_OUTPUT_DIR = Path("output/deepseek_five_case_comparison_20260913")
-DEFAULT_MODEL = "DeepSeek-V4-Flash"
+DEFAULT_MODEL = "DeepSeek-V4.1-Flash"
 DEFAULT_SEED = 20260913
 CASE_LABELS = ("病例 A", "病例 B", "病例 C", "病例 D", "病例 E")
 CATEGORY_WITH_PRE = "带入科前记录"

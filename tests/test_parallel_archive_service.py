@@ -219,3 +219,42 @@ def test_reserve_history_without_using_bootstrap_slots():
     assert service.dispatch_lane('first',queues,{}) is None
     assert service.adjust_limit(6,8,'RateLimitError','held_or_failed',200,0)==(4,200)
     assert service.adjust_limit(4,8,None,'published_verified',400,200)==(6,400)
+
+
+def test_continuation_survives_replanning_without_superseding_newer_chart(monkeypatch):
+    monkeypatch.setattr(service.job.sync,'patient_log_reference',lambda x:x)
+    end=dt.date(2026,12,27)
+    old=end-dt.timedelta(days=60)
+    yesterday=end-dt.timedelta(days=1)
+    rotation={'a':999}
+    queues=dict(daily=[],history=[],first=[])
+    work=('a','a',yesterday,[old,yesterday],False)
+    service.enqueue_followup(queues,work,end,'held_or_failed',rotation)
+    assert rotation['a']==999
+    service.enqueue_followup(queues,work,end,'published_verified',rotation)
+    refreshed=service.partition({'a':[yesterday],'b':[yesterday],'c':[old,end]},
+                                set('abc'),{},set(),set(),rotation,{'a':yesterday,'b':yesterday,'c':end})
+    assert refreshed['daily'].pop()[-2:]==('c',old)
+    assert refreshed['daily'].pop()[-2:]==('a',yesterday)
+
+
+def test_only_previous_output_budget_is_reusable():
+    from dataclasses import replace
+    sync=service.job.sync
+    cfg=sync.ModelConfig('https://openapi.seu.edu.cn/v1','test','DeepSeek-V4.1-Flash',
+                         300,2,1,32768,32768,200000)
+    old=replace(cfg,daily_max_tokens=16384,summary_max_tokens=16384)
+    valid=sync.reusable_generation_hashes(cfg)
+    assert valid=={sync.daily_generation_configuration(c) for c in (cfg,old)}
+    for other in [replace(old,max_input_chars=80000),replace(old,model='DeepSeek-V4-Flash'),
+                  replace(old,base_url='https://example.invalid'),replace(old,daily_max_tokens=8192)]:
+        assert sync.daily_generation_configuration(other) not in valid
+
+
+def test_three_seu_review_models_use_higher_output_cap():
+    gate=service.worker.p.gate
+    for model in [gate.SEU_PRIMARY,*gate.BOOTSTRAP_MODELS]:
+        params=gate.review_request_parameters(dict(backend='deepseek_api',base_url=gate.SEU_ENDPOINT,model=model))
+        assert params['model']==model and params['max_tokens']==32768
+    assert 'DeepSeek-V4-Flash' in gate.DEEPSEEK_MODELS
+    assert 'DeepSeek-V4-Flash' not in gate.DEEPSEEK_ENDPOINT_MODELS[gate.SEU_ENDPOINT]
