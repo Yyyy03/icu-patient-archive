@@ -143,7 +143,7 @@ def process(pid,ref,day,model,cfg,generator,ledger):
 
 
 def review_budget():
-    return 'compact-v3:' + str(worker.p.gate.review_char_limit())
+    return 'incremental-v4:' + str(worker.p.gate.review_char_limit())
 
 
 def attempt_limit(last):
@@ -198,6 +198,8 @@ def dispatch_lane(preferred,queues,assigned):
 
 
 def adjust_limit(limit, ceiling, error, status, now, last_change):
+    if error=='SlowGateway' and now-last_change>=120:
+        return max(4,limit-2),now
     if error in ('InternalServerError','APITimeoutError') and now-last_change >= 120 and limit>6:
         return max(6,limit-2),now
     if error == 'RateLimitError' and now-last_change >= 30:
@@ -263,6 +265,7 @@ def serve():
     planning=None
     since_scan=set()
     cooldown={}
+    next_dispatch={}
     paused={}
     failures={}
     with ThreadPoolExecutor(max_workers=len(slots)+1) as pool:
@@ -318,17 +321,22 @@ def serve():
                 lane,started_at=assigned.pop(ref)
                 event.update(patient_ref=ref,lane=lane,at=str(now),elapsed_s=round(time.monotonic()-started_at,1))
                 if event.get('packet_sha256'):
-                    worker.save_review_event(ledger,event['packet_sha256'],event,300 if event.get('error_type')=='InternalServerError' else 60)
+                    backoff=300 if event.get('error_type')=='InternalServerError' else 60
+                    worker.save_review_event(ledger,event['packet_sha256'],event,max(backoff,event.get('retry_after_s',0)))
                 job.audit(out/('events_'+str(now.date())+'.jsonl'),{k:event[k] for k in
-                    ('patient_ref','lane','at','elapsed_s','status','defer_reason','http_status','reviewer_model','error_type','packet_sha256') if k in event})
+                    ('patient_ref','lane','at','elapsed_s','status','defer_reason','http_status','retry_after_s','gateway_elapsed_s','reviewer_model','error_type','packet_sha256') if k in event})
                 lane_counts=counts.setdefault(lane,{})
                 status=event['status']
                 lane_counts[status]=lane_counts.get(status,0)+1
                 fatal |= bool(event.get('fatal_configuration'))
                 if lane != 'first':
-                    limit,last_change=adjust_limit(limit,ceiling,event.get('error_type'),status,time.monotonic(),last_change)
-                if event.get('error_type')=='RateLimitError':
-                    cooldown[slot[1]]=time.monotonic()+60
+                    error=event.get('error_type')
+                    if event.get('http_status')==502 and event.get('gateway_elapsed_s',0)>=240:
+                        error='SlowGateway'
+                    limit,last_change=adjust_limit(limit,ceiling,error,status,time.monotonic(),last_change)
+                if event.get('error_type')=='RateLimitError' or event.get('retry_after_s'):
+                    until=time.monotonic()+max(60,event.get('retry_after_s',0))
+                    cooldown[slot[1]]=max(cooldown.get(slot[1],0),until)
                 work=working.pop(ref)
                 key=(ref,work[3][0])
                 if status=='generation_failed':
@@ -363,7 +371,7 @@ def serve():
                 lane=dispatch_lane(preferred,queues,assigned)
                 if lane != 'first' and sum(v[0]!='first' for v in assigned.values())>=limit:
                     continue
-                if fatal or not lane or cooldown.get(model,0)>time.monotonic():
+                if fatal or not lane or max(cooldown.get(model,0),next_dispatch.get(model,0))>time.monotonic():
                     continue
                 *_,ref,pid,day=queues[lane].pop()
                 if ref in active:
@@ -374,6 +382,7 @@ def serve():
                     break
                 working[ref]=(pid,ref,latest[pid],tails[pid],pid not in archived)
                 assigned[ref]=(lane,time.monotonic())
+                next_dispatch[model]=time.monotonic()+1.5
                 rotation[ref]=time.time()
                 active[ref]=(pool.submit(process,pid,ref,day,model,cfg,generator,ledger),slot)
                 slots.remove(slot)

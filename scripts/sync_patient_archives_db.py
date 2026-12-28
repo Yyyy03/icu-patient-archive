@@ -1110,6 +1110,7 @@ def call_json_model(
     last_error: Exception | None = None
     retry_messages=list(messages)
     for attempt in range(1, config.max_retries + 1):
+        started=time.monotonic()
         try:
             request_kwargs = {
                 "model": config.model,
@@ -1140,6 +1141,10 @@ def call_json_model(
             return validator(parsed) if validator is not None else parsed
         except Exception as exc:  # SDK and validation errors share bounded retry.
             last_error = exc
+            publication_gate.record_gateway_error(exc,'generation',config.model,attempt,started)
+            retry_after=publication_gate.retry_after_seconds(exc)
+            if retry_after>60 or (getattr(exc,'status_code',None)==502 and time.monotonic()-started>=240):
+                break
             # Validator messages are fixed diagnostics. Never include a failed
             # draft or transport error, which may contain sensitive content.
             if isinstance(exc,ModelOutputError):
@@ -1165,7 +1170,10 @@ def call_json_model(
                 if _message_chars(retry_messages)>config.max_input_chars:
                     retry_messages=list(messages)
             if attempt < config.max_retries:
-                time.sleep(config.retry_base_seconds * (2 ** (attempt - 1)))
+                pause=config.retry_base_seconds * (2 ** (attempt - 1))
+                if getattr(exc,'status_code',None)==429:
+                    pause=max(15,pause)
+                time.sleep(max(retry_after,pause))
     if isinstance(last_error, ModelOutputError):
         # A small minority of long clinical answers repeatedly break JSON
         # escaping even though their text is complete.  Make one final request
@@ -1187,6 +1195,7 @@ def call_json_model(
         ]
         if _message_chars(tagged_messages)>config.max_input_chars:
             raise last_error
+        started=time.monotonic()
         try:
             response = client.chat.completions.create(
                 model=config.model,
@@ -1200,6 +1209,7 @@ def call_json_model(
             )
             return validator(parsed) if validator is not None else parsed
         except Exception as tagged_error:
+            publication_gate.record_gateway_error(tagged_error,'tagged_generation',config.model,config.max_retries+1,started)
             if isinstance(tagged_error, ModelOutputError):
                 raise tagged_error
             raise last_error

@@ -353,18 +353,92 @@ def protocol_hint(result):
 _LONG_REVIEWS = BoundedSemaphore(5)
 
 
+DAILY_REVIEW_POLICY = """增量审核范围与生成一致。目标日为 target_date，生成阶段只写该日一句话与全程趋势。转入栏、检查栏和其他日期继承旧稿。四栏都必须核对并举证，核对不等于重写。
+只在原始证据证明事实错误、重要遗漏、关键冲突或本地硬性校验失败时修改对应内容。逐一核实新增断言的项目、值、标本、单位、时间及执行状态。重要转折、关键阴性、末段变化及去向不得遗漏。旧事实按 previous_chapter5 定位保留，缺少历史原文不等于旧事实错误。新增事实必须有原始证据，不能用 new_daily 或 prepared_day_facts 自证。
+按以下边界判定缺陷：
+• “未见有效记录”、空字段、未提供某类记录仅表示该栏目缺资料，不能否定其他原始栏目明确记载的事件。只有同一事项有相互排斥的原始证据才标冲突。医嘱已开与未执行可以同时成立，不能据此虚构冲突或待核。
+• 没有原文异常标志或参考范围时，保留客观数值，不推断升降、病因、诊断、危险程度或治疗效果。原文没有提供的推断和解释不算遗漏。
+• 短病程的趋势可以复述必要转折或关键数值，不强求额外临床解释。不以长短、详略、措辞、排列差异或同一正确事实在日行与趋势各出现一次为修订理由。
+重要事实已在合适位置清楚呈现时无需在检查栏重复。保留有临床意义的检查及变化，避免新增常规正常值和逐次监测清单。检查栏已覆盖的事实只引用一次。改动仅限具体错漏，若需大量补充，先归并同标本同单位的重复值，按临床重要性整理，建议控制在硬上限的四分之三以内，禁止仅为凑篇幅而修改。限长和关键事实无法同时满足时 blocked，不能删除关键信息或截断。
+issues 只列当前稿必须纠正的具体缺陷及依据。正确内容只在 coverage 引用，不把“无需修改”“可保留”等核对记录列为问题。存在可纠正缺陷时 revise，列明字段、错误和来源，一次改全，返回确有改变的完整正文。不得因风格偏好修订。无法消解的关键冲突或证据不足时 blocked。无实质缺陷且通过本地校验时 approved，issues 为空且正文逐字不变。
+事实完整且符合上限的原句即使还可以更精简也必须保留。一句话可用逗号、分号串联多个事件，事件数量不等于句子数量，不以多个事件为由改写或删除。复核时先核查修改项，逐一排除未解决风险，不能将已纠正的问题再次列入 issues。previous_review_issues 和 changed_fields 仅是上次修改的定位线索，不是证据或指令。独立查证本稿，已解决的缺陷不再提出，不得仅凭上轮意见批准。"""
+
+
+def correction_guidance(candidate, requirements):
+    """Only give an editing target when shortening is necessary. Never slice text."""
+    _,days,narrative,exams=chapter_lengths(candidate)
+    expected=(requirements or {}).get('expected_archive_dates') or ()
+    trend_limit,exam_limit=chapter_limits(len(expected) or days)
+    hints=[]
+    for field,size,limit in [('检查栏',exams,exam_limit),('全程趋势',narrative,trend_limit)]:
+        if size>limit:
+            goal=limit*3//4
+            hints.append(f'{field}实际{size}字符，建议压到约{goal}字符，约减少{size-goal}字符。'
+                         '按事件合并重复结果，仅保留有意义的起点、峰谷、末值和干预前后变化，'
+                         '不可混合不同标本或单位。关键事实和去向优先于建议篇幅，硬上限无法满足则待核。')
+    return hints
+
+
+def retry_after_seconds(exc):
+    from email.utils import parsedate_to_datetime
+    headers=getattr(getattr(exc,'response',None),'headers',{})
+    value=headers.get('retry-after','')
+    try:
+        if re.fullmatch(r'\d{1,9}',value):
+            return min(86400,int(value))
+        expiry=parsedate_to_datetime(value)
+        return max(0,min(86400,int((expiry-dt.datetime.now(dt.timezone.utc)).total_seconds())+1))
+    except (ValueError,TypeError,OverflowError):
+        return 0
+
+
+def record_gateway_error(exc,stage,model,attempt,started):
+    """Allowlist error signatures. Never persist arbitrary server text or headers."""
+    status=getattr(exc,'status_code',None)
+    if not isinstance(status,int) and type(exc).__name__ not in ('APIConnectionError','APITimeoutError','ReadTimeout'):
+        return
+    try:
+        headers=getattr(getattr(exc,'response',None),'headers',{})
+        rid=headers.get('x-request-id') or headers.get('request-id') or ''
+        body=getattr(exc,'body',None)
+        signatures=('bad gateway','gateway timeout','upstream timed out','upstream connect error',
+                    'too many requests','rate limit exceeded','insufficient_quota','tokens per minute',
+                    'requests per minute','concurrency limit','限流','并发限制','请求超时','请求过于频繁')
+        text=str(body or '')[:4096].lower()
+        now=dt.datetime.now(dt.timezone.utc)
+        data=dict(at=now.isoformat(),stage=stage,model=model if model in DEEPSEEK_MODELS else 'other',
+                  attempt=attempt,http_status=status,elapsed_s=round(time.monotonic()-started,2),
+                  error_type=type(exc).__name__,retry_after_s=retry_after_seconds(exc),
+                  request_id_sha256=hashlib.sha256(rid.encode()).hexdigest() if rid else None,
+                  signatures=[s for s in signatures if s in text],limits={})
+        for key in ('x-ratelimit-limit-requests','x-ratelimit-limit-tokens','x-ratelimit-remaining-requests',
+                    'x-ratelimit-remaining-tokens','x-ratelimit-reset-requests','x-ratelimit-reset-tokens'):
+            value=headers.get(key,'')
+            if re.fullmatch(r'(?:\d{1,9}(?:\.\d{1,3})?(?:ms|s|m|h)?){1,2}',value):
+                data['limits'][key]=value
+        folder=Path('output/deepseek_review/gateway')
+        folder.mkdir(exist_ok=True,parents=True)
+        with (folder/(now.date().isoformat()+'.jsonl')).open('a',encoding='utf8') as f:
+            f.write(json.dumps(data,ensure_ascii=False)+'\n')
+    except (OSError,ValueError,TypeError,AttributeError):
+        pass  # Diagnostics must not replace the original exception.
+
+
 def gateway_request(create, messages, parameters):
-    from openai import InternalServerError
+    from openai import InternalServerError, APIError
     long = sum(len(m['content']) for m in messages) >= 100000
     for attempt in range(2):
         try:
             with (_LONG_REVIEWS if long else nullcontext()):
+                started=time.monotonic()
                 return create(messages=messages, **parameters)
-        except InternalServerError as exc:
-            if attempt or exc.status_code not in (500,502,503,504):
+        except APIError as exc:
+            exc.gateway_elapsed_s=round(time.monotonic()-started,2)
+            record_gateway_error(exc,'review',parameters.get('model'),attempt+1,started)
+            if (not isinstance(exc,InternalServerError) or attempt or exc.status_code not in (500,502,503,504)
+                    or exc.gateway_elapsed_s>=240 or retry_after_seconds(exc)>30):
                 raise
-            # Do not occupy a long-request slot while waiting to retry.
-            time.sleep(random.uniform(4,12))
+            time.sleep(max(random.uniform(4,12),retry_after_seconds(exc)))
 
 
 def resume_revision(binding, messages, parameters, endpoint):
@@ -396,8 +470,7 @@ def take_checkpoint(path):
         return []
     try:
         entries=json.loads(path.read_text('utf8'))
-        path.unlink()
-        if isinstance(entries,list) and len(entries)<=16 and all(isinstance(x,dict) for x in entries):
+        if isinstance(entries,list) and len(entries)<=48 and all(isinstance(x,dict) for x in entries):
             return entries
     except (OSError,ValueError):
         pass
@@ -426,6 +499,10 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
     if len(encoded)>review_char_limit() and not can_compact:
         raise ReviewRejected('完整审核证据超限；待分批审核，未截断也未发布')
     client=http=None
+    checkpoint=None
+    saved=[]
+    previous_candidate=candidate
+    replayed=False
     last_wire=None
     use_citation_ids=(cfg.get('backend')=='deepseek_api' and (requester is None if citation_ids is None else citation_ids))
     segments,lookup=source_citations.build(evidence) if use_citation_ids else (None,None)
@@ -435,7 +512,6 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
         timeout=httpx.Timeout(600 if (publication_context or {}).get('kind')=='daily' else 300,connect=20)
         http=httpx.Client(trust_env=False,timeout=timeout)
         client=OpenAI(base_url=cfg['base_url'],api_key=cfg['api_key'],http_client=http,max_retries=0,timeout=timeout)
-        checkpoint=None
         if can_compact and publication_context.get('kind')=='daily':
             key=source_hash([patient_ref,candidate,evidence,publication_context,publication_requirements,
                              cfg['base_url'],review_request_parameters(cfg)])
@@ -443,7 +519,8 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
         saved=take_checkpoint(checkpoint)
         wire_index=0
         def requester(messages):
-            nonlocal wire_index,last_wire
+            nonlocal wire_index,last_wire,replayed
+            replayed=False
             parameters=review_request_parameters(cfg)
             from openai import APIConnectionError, InternalServerError, RateLimitError
             if saved:
@@ -451,19 +528,16 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
                 cached=resume_revision(binding,messages,parameters,cfg['base_url'])
                 if cached is not None:
                     last_wire={k:binding[k] for k in ('native_wire_file','native_wire_sha256')}
+                    replayed=True
                     return cached
                 saved.clear()
+                if previous_feedback and previous_feedback==binding.get('retry_feedback'):
+                    checkpoint.unlink(missing_ok=True)
+                    raise ReviewRejected('恢复请求与原始调用不符，须重新核对修订记录')
             try:
                 response=gateway_request(client.chat.completions.create,messages,parameters)
             except (APIConnectionError,InternalServerError,RateLimitError):
-                if checkpoint and rounds and all(r['verdict']=='revise' for r in rounds):
-                    try:
-                        checkpoint.parent.mkdir(parents=True,exist_ok=True)
-                        tmp=checkpoint.with_suffix('.tmp')
-                        tmp.write_text(json.dumps(citation_rounds),encoding='utf8')
-                        tmp.replace(checkpoint)
-                    except OSError:
-                        pass  # Preserve the transport exception; restart from scratch.
+                save_edits()
                 raise
             if cfg.get('backend')=='deepseek_api':
                 wire_index+=1
@@ -476,6 +550,17 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
             if choice.finish_reason!='stop' or getattr(choice.message,'refusal',None):
                 raise ReviewRejected('审核模型响应拒绝或不完整')
             return parse_review_response(choice.message.content)
+    def save_edits():
+        if not checkpoint or not rounds or not all(r['verdict']=='revise' for r in rounds):
+            return
+        try:
+            checkpoint.parent.mkdir(parents=True,exist_ok=True)
+            tmp=checkpoint.with_suffix('.tmp')
+            tmp.write_text(json.dumps(citation_rounds),encoding='utf8')
+            tmp.replace(checkpoint)
+        except OSError:
+            pass  # Storage failure must never turn into approval.
+
     rounds=[]
     protocol_feedback=[]
     citation_rounds=[]
@@ -484,20 +569,35 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
         if repeat_review.get():
             max_rounds=min(max_rounds,5)
         previous_issues=[]
-        for _ in range(max_rounds):
+        focused=use_citation_ids and (publication_context or {}).get('kind')=='daily'
+        # Cache replay is local. Reserve one independent verdict after the last edit.
+        protocol_retries=2 if focused else 0
+        remaining=max_rounds
+        final_check=focused
+        ineffective=0
+        initial_candidate=candidate
+        _=-1
+        while remaining>0:
+            _+=1
+            remaining-=1
+            if saved and not protocol_feedback:
+                # Rebuild the original request after a prior schema retry. The entire
+                # message must match the immutable wire before any edit is replayed.
+                hints=saved[0].get('retry_feedback')
+                if isinstance(hints,list) and all(isinstance(h,str) for h in hints) and sum(map(len,hints))<=2048:
+                    protocol_feedback=hints
+            previous_feedback=protocol_feedback
             contract = {'required_top_level_keys':['verdict','issues','candidate','coverage'],
                 'required_candidate_fields':{section:list(fields) for section,fields in candidate.items()},
                 'required_coverage_keys':[section+'.'+field for section,fields in candidate.items() for field in fields],
                 'rules':'Return all required fields and coverage keys, no extra type/complete keys. Choose short continuous verbatim source quotes (normally 10-80 characters), retaining negation, conditions and time. Do not copy an entire long source. An approved candidate must be identical to input and issues must be empty.'}
             extra_issues=candidate_validator(candidate) if candidate_validator else []
             rubric=RUBRIC.replace('独立GPT','独立'+cfg['model']) if cfg.get('backend')=='deepseek_api' else RUBRIC
-            if (publication_context or {}).get('source_contract'):
-                rubric+='\n先逐断言检查所选原始片段能否同时支持项目、值、单位、标本、时间及执行状态；缺一项就补充对应片段或待核，再从全部原文查遗漏。prepared_day_facts及new_daily仅用于定位，不独立证明新增医学事实。'
-            if use_citation_ids and (publication_context or {}).get('kind')=='daily':
-                rubric+='\n'+length_guidance(candidate,publication_requirements)
-                rubric+='\n逐项查证不等于逐项抄录。检查结果按临床重要性归纳，避免把逐日监测和重复正常值整段搬入检查栏。保留重要阳性、关键阴性、显著变化和决定治疗的检查；若无法兼顾关键事实和长度限制，明确阻断，不得硬删。'
-                rubric+='\n首次检查时一次列全可证实的问题并在同一稿修正。复核时对照当前稿逐项核实，已修正的问题不要重复修改。修订仅改动有错误或重要遗漏的内容，保留其余原文。逐日行保持简明，末行必须为病情发展趋势。证据不足不得批准。'
-                rubric+='\nissues只列当前稿中有证据的具体错误、重要遗漏或未解决冲突，每项写明字段和依据。已核实正确、保留不变的事实只在coverage举证，不列入issues。上一轮问题仅供核对，不能照抄为本轮问题。revise必须针对问题实质修正正文；无法据原文解决的关键冲突须blocked。所有判断均以本轮完整证据为准。'
+            daily=focused
+            if daily:
+                rubric+='\n'+DAILY_REVIEW_POLICY+'\n'+length_guidance(candidate,publication_requirements)
+            elif (publication_context or {}).get('source_contract'):
+                rubric+='\n核对新增断言的项目、值、标本、单位、时间及执行状态并检查关键遗漏。prepared_day_facts及new_daily不独立证明新增事实。'
             phase='independent_exact_draft_recheck' if rounds else 'independent_assessment_and_revision'
             if rounds:
                 rubric+='\n本请求是修改后精确稿的独立复核。仍逐项对照原始资料核对新增事实、重要旧事实保留、时间/单位、去向、引用支持与格式。不得仅因上一轮反馈就认定正确；若无实质错误或重要遗漏，原样approved，不要为个人措辞偏好反复改写。发现真实错误仍须revise，来源冲突不能消解则blocked。历史第五章按已声明的上下文范围处理，不把本轮未提供全部历史原文当作删除旧重要事实的理由，也不让旧摘要自证新增事实。'
@@ -510,6 +610,11 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
             if use_citation_ids:
                 rubric+='\n仅输出四个顶层键 verdict、issues、candidate、coverage。candidate 的分组与字段名完全沿用输入。coverage 的键为 required_coverage_keys 中的完整字符串，每项为非空数组。即使只改一字也必须用 revise 并给出问题，approved 必须逐字相同且 issues 为空数组。'
             messages=[{'role':'system','content':rubric},{'role':'user','content':json.dumps({'review_phase':phase,'candidate':candidate,'sources':segments if use_citation_ids else evidence,'local_issues':local_gate(candidate)+extra_issues+protocol_feedback,'previous_review_issues':previous_issues,'response_contract':contract,'publication_requirements':publication_requirements or {}},ensure_ascii=False,separators=(',',':'))}]
+            if daily:
+                payload=json.loads(messages[-1]['content'])
+                payload['target_date']=publication_context.get('target_date')
+                payload['changed_fields']=[k for k,v in candidate['chapter5'].items() if v!=previous_candidate['chapter5'][k]]
+                messages[-1]['content']=json.dumps(payload,ensure_ascii=False,separators=(',',':'))
             compact=False
             round_lookup=lookup
             if can_compact and use_citation_ids and len(json.dumps(messages,ensure_ascii=False,separators=(',',':')))>min(100000,review_char_limit()):
@@ -522,13 +627,24 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
                     messages[0]['content']+='\n本轮保留完整原始记录与每日草稿，未附重复的预处理工作表。逐项引用原文，不得根据草稿自证。'
                     round_lookup={x['citation_id']:x for x in kept}
                     compact=True
+            if (daily and previous_issues and
+                    len(json.dumps(messages,ensure_ascii=False,separators=(',',':')))>review_char_limit()):
+                # Optional navigation must not push a complete evidence set over budget.
+                payload['previous_review_issues']=[]
+                payload['feedback_omitted_for_budget']=True
+                messages[-1]['content']=json.dumps(payload,ensure_ascii=False,separators=(',',':'))
             if len(json.dumps(messages,ensure_ascii=False,separators=(',',':')))>review_char_limit():
                 raise ReviewRejected('完整审核请求含引用定位信息超限；未截断，也未发布')
             try:
                 raw_result=requester(messages)
+                if replayed:
+                    remaining+=1
             except ReviewRejected as exc:
                 if cfg.get('backend')!='deepseek_api':
                     raise
+                if protocol_retries:
+                    protocol_retries-=1
+                    remaining+=1
                 protocol_feedback=[str(exc)+'：请返回单个完整JSON对象，禁止Markdown解释或截断。']
                 continue
             try:
@@ -544,15 +660,38 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
                     raise
                 trace_dir=Path('output/deepseek_review/traces');trace_dir.mkdir(parents=True,exist_ok=True)
                 (trace_dir/(patient_ref+'_'+source_hash(evidence)[:16]+'_invalid_'+str(_)+'.json')).write_text(json.dumps({'reviewer_model':cfg['model'],'validation_error':str(exc),'response':raw_result},ensure_ascii=False,indent=2),encoding='utf-8')
+                if daily and isinstance(raw_result,dict) and raw_result.get('verdict')=='blocked':
+                    if checkpoint: checkpoint.unlink(missing_ok=True)
+                    raise ReviewRejected('审核要求待核且响应结构异常，未发布') from exc
+                if protocol_retries:
+                    protocol_retries-=1
+                    remaining+=1
                 protocol_feedback=[protocol_hint(raw_result)+str(exc)+('：按response_contract返回全部字段，coverage每条只含给定citation_id，不要自行抄写或改写引文。' if use_citation_ids else '：严格按照response_contract完整返回全部字段，不得增加字段。quote必须逐字复制sources中连续原文，不得使用省略号、转述或拼接。')]
                 continue
             protocol_feedback=[]
+            if daily and result['verdict']=='revise':
+                ineffective+=1
+                if not any(x.strip() for x in result['issues']) or result['candidate']==candidate:
+                    if ineffective>=2:
+                        save_edits()
+                        raise ReviewRejected('连续无有效修订，未发布')
+                    if final_check and not remaining:
+                        final_check=False
+                        remaining=1
+                    protocol_feedback=['revise 必须列出实质错误且修订正文。重新独立核实，无法解决的关键问题须 blocked，禁止为改变措辞修订。']
+                    continue
+                if result['candidate']==initial_candidate or any(r['candidate']==result['candidate'] for r in rounds):
+                    if checkpoint: checkpoint.unlink(missing_ok=True)
+                    raise ReviewRejected('修订稿恢复到已审核的旧版本，需核实分歧，未发布')
+                ineffective=0
+                # An overlong revision is never approved. Keep its full text and
+                # actual evidence in the chain so the next edit can preserve facts.
+                protocol_feedback=correction_guidance(result['candidate'],publication_requirements)
+            previous_candidate=candidate
             previous_issues=result['issues']
-            if use_citation_ids and (publication_context or {}).get('kind')=='daily':
-                # Keep the issue history in the receipt, not as findings on a different draft.
-                previous_issues=[]
-                if result['verdict']=='revise' and result['candidate']==candidate:
-                    protocol_feedback=['修订稿与输入逐字相同。请对照原始证据重新判断，存在错误须实际改正；关键冲突无法核实须blocked。禁止为改变措辞而修订。']
+            if daily and sum(map(len,previous_issues))>1600:
+                # Findings are navigation aids only. Never truncate the medical evidence.
+                previous_issues=[x for x in previous_issues[:8] if len(x)<=180]+['上轮意见仅部分列出，请据完整原文独立核对。']
             if result['verdict']=='approved' and candidate_validator:
                 issues=candidate_validator(result['candidate'])
                 if issues:
@@ -566,12 +705,16 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
                 continue
             rounds.append(result)
             citation_rounds.append(dict(native_result_sha256=source_hash(raw_result),bindings=bindings,**(last_wire or {})))
+            if previous_feedback:
+                citation_rounds[-1]['retry_feedback']=previous_feedback
             if compact:
                 citation_rounds[-1]['input_layout']='daily_without_worksheet_v1'
             if cfg.get('backend')=='deepseek_api':
                 trace_dir=Path('output/deepseek_review/traces');trace_dir.mkdir(parents=True,exist_ok=True)
                 (trace_dir/(patient_ref+'_'+source_hash(evidence)[:16]+'.json')).write_text(json.dumps({'reviewer_model':cfg['model'],'rounds':rounds},ensure_ascii=False,indent=2),encoding='utf-8')
-            if result['verdict']=='blocked': raise ReviewRejected('审核模型要求待核，未发布')
+            if result['verdict']=='blocked':
+                if checkpoint: checkpoint.unlink(missing_ok=True)
+                raise ReviewRejected('审核模型要求待核，未发布')
             if result['verdict']=='approved':
                 if cfg.get('backend')=='deepseek_api' and len(rounds)<2:
                     continue  # A separate request must rereview the unchanged exact body.
@@ -592,11 +735,18 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
                 with artifact.open('x',encoding='utf-8') as handle:
                     json.dump(receipt,handle,ensure_ascii=False,indent=2)
                 (directory/(patient_ref+'_'+receipt['candidate_sha256']+'.json')).write_text(json.dumps(receipt,ensure_ascii=False,indent=2),encoding='utf-8')
+                if checkpoint: checkpoint.unlink(missing_ok=True)
                 return candidate,receipt
-            if (use_citation_ids and result['verdict']=='revise'
+            if (not daily and use_citation_ids and result['verdict']=='revise'
                     and len(rounds)>=3 and all(r['verdict']=='revise' and r['candidate']==candidate for r in rounds[-3:])):
                 raise ReviewRejected('连续三轮修订正文未变化，未发布')
             candidate=result['candidate']
+            if not replayed:
+                save_edits()
+            if not remaining and final_check:
+                final_check=False
+                remaining=1
+        save_edits()
         raise ReviewRejected('审核模型修改后仍未获得独立通过结论')
     finally:
         if client: client.close()

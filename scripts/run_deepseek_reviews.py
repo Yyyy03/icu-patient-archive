@@ -157,7 +157,7 @@ def publication_rules(before, packet):
     if context.get('target_date'):dates.add(context['target_date'])
     dates=sorted(dates)
     requirements=dict(expected_archive_dates=dates,
-        post_transfer_condition_format='每个日期恰好一行YYYY-MM-DD：一句话，日期按expected_archive_dates完整且有序。最后恰好一行病情发展趋势：截至最后日期，后接充分的全程总结；总结内不要换行。不增加其他标题、空行、首尾空格或额外段落。所有临床事实仍须依原始来源审核，禁止为格式合规编造事实。')
+        post_transfer_condition_format='每个日期恰好一行YYYY-MM-DD：一句话（一句话可按时序包含多个事件，不可遗漏关键时点或结局），日期按expected_archive_dates完整且有序。最后恰好一行病情发展趋势：截至最后日期，后接充分的全程总结；总结内不要换行。不增加其他标题、空行、首尾空格或额外段落。所有临床事实仍须依原始来源审核，禁止为格式合规编造事实。')
     if context.get('kind') == 'daily' and context.get('target_date') in {
             str(row['archive_date'])[:10] for row in before if row.get('generation_status') == 'generated'}:
         requirements['existing_day_revision'] = (
@@ -247,6 +247,8 @@ def review_one(item, ids, cfg):
         status_code=getattr(exc,'status_code',None)
         if isinstance(status_code,int) and 400<=status_code<=599:
             event['http_status']=status_code
+            event['retry_after_s']=p.gate.retry_after_seconds(exc)
+            event['gateway_elapsed_s']=getattr(exc,'gateway_elapsed_s',0)
         if isinstance(exc, (p.gate.ReviewRejected,p.sync.ModelOutputError)):
             event['reason'] = str(exc)
         if exc.args and isinstance(exc.args[0],int):event['database_error_code']=exc.args[0]
