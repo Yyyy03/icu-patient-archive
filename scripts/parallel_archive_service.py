@@ -47,6 +47,14 @@ def plan(end):
         c.close()
 
 
+def chart_row(pid, ref, newest, days, last, existing):
+    # A started chart owns its place through verified days and plan refreshes.
+    # Among new choices, latest source date wins, then fewest remaining days.
+    day=min(days)
+    return (0 if last==-1 else 1, -newest.toordinal(), len(days),
+            last, day in existing, -day.toordinal(), ref, pid, day)
+
+
 def partition(groups, recent, archived, held, busy, rotation, latest=None):
     queues = {"daily": [], "history": [], "first": []}
     for pid, days in groups.items():
@@ -54,15 +62,8 @@ def partition(groups, recent, archived, held, busy, rotation, latest=None):
         if ref in held or ref in busy or not days:
             continue
         lane = "daily" if pid in recent else ("history" if pid in archived else "first")
-        day = min(days)
-        # Newest source day determines chart priority, never reverse clinical chronology.
         newest = (latest or {}).get(pid) or max(days)
-        last=rotation.get(ref,0)
-        # Keep verified continuations first, then close short charts within
-        # the same recency tier. Retain rotation for other ties and long stays.
-        rank=-1 if last==-1 else min(3,len(days))
-        queues[lane].append((-newest.toordinal(),rank,last,day in archived.get(pid,()),
-                             len(days), -day.toordinal(), ref, pid, day))
+        queues[lane].append(chart_row(pid,ref,newest,days,rotation.get(ref,0),archived.get(pid,())))
     return {name:sorted(rows,reverse=True) for name,rows in queues.items()}
 
 
@@ -219,12 +220,10 @@ def enqueue_followup(queues, work, end, status, rotation=None):
     if not tail:
         return
     lane = 'daily' if newest >= end-dt.timedelta(days=6) else 'history'
-    # Preserve the in-progress chart's tie-break across a queue refresh.
-    # The next dispatch consumes this marker by recording the dispatch time.
+    # Persist until this chart finishes or the current day is blocked.
     if rotation is not None:
         rotation[ref]=-1
-    queues[lane].append((-newest.toordinal(), -1, -1, False, len(tail),
-                         -tail[0].toordinal(), ref, pid, tail[0]))
+    queues[lane].append(chart_row(pid,ref,newest,tail,-1,()))
     queues[lane].sort(reverse=True)
     return tail
 
@@ -243,6 +242,18 @@ def dispatch_order(slots,queues):
         lane=choose_lane(slot[0],queues)
         return queues[lane][-1] if lane else (float('inf'),)
     return sorted(slots,key=head)
+
+
+def can_start(lane, queues, active_count, limit):
+    # Bootstrap is also a whole-chart commitment: it needs a regular slot
+    # immediately afterwards. Never open more charts on top of that limit.
+    if not lane or active_count>=limit:
+        return False
+    if lane=='first':
+        other=choose_lane('daily',queues)
+        if other and queues[other][-1][:3]<queues[lane][-1][:3]:
+            return False
+    return True
 
 
 def active_source_dates(working):
@@ -314,6 +325,7 @@ def serve():
     ledger=json.loads(ledger_path.read_text('utf8')) if ledger_path.exists() else {}
     rotation_path=out/'rotation.json'
     rotation=json.loads(rotation_path.read_text('utf8')) if rotation_path.exists() else {}
+    rotation_dirty=False
     active={}
     counts={}
     ceiling=day_ceiling()
@@ -364,7 +376,7 @@ def serve():
                     # A verified continuation queued during this scan must not be
                     # discarded when the older planning snapshot replaces queues.
                     continuations = [row for queue in queues.values() for row in queue
-                                     if row[1] == -1 and row[-2] in groups
+                                     if row[0] == 0 and row[-2] in groups
                                      and row[-3] not in active and row[-3] not in held]
                     old_tails=tails
                     tails=dict(groups)
@@ -378,8 +390,8 @@ def serve():
                             continue
                         tails[pid]=old_tails[pid]
                         archived.setdefault(pid,set())
-                        lane='daily' if pid in recent else 'history'
-                        queues[lane].append((-latest[pid].toordinal(),*row[1:]))
+                        lane='daily' if latest[pid]>=end-dt.timedelta(days=6) else 'history'
+                        queues[lane].append(chart_row(pid,row[-3],latest[pid],tails[pid],-1,archived[pid]))
                     for queue in queues.values():
                         queue.sort(reverse=True)
                     next_plan=time.monotonic()+600
@@ -433,6 +445,9 @@ def serve():
                 if tail:
                     tails[work[0]]=tail
                     archived.setdefault(work[0],set()).add(work[3][0])
+                else:
+                    rotation[ref]=time.time()
+                    rotation_dirty=True
                 del active[ref]
                 slots.append(slot)
             if fatal and not active:
@@ -449,9 +464,7 @@ def serve():
             for slot in dispatch_order(slots,queues):
                 preferred,model=slot
                 lane=choose_lane(preferred,queues)
-                if lane != 'first' and sum(v[0]!='first' for v in assigned.values())>=limit:
-                    continue
-                if fatal or not lane:
+                if fatal or not can_start(lane,queues,len(active),limit):
                     continue
                 ref,pid,day=queues[lane][-1][-3:]
                 older=day<end and day not in archived.get(pid,())
@@ -480,18 +493,24 @@ def serve():
                     turn+=1
                 next_dispatch[selected.model]=next_dispatch[reviewer]=time.monotonic()+1.5
                 routes[ref]=(selected.model,reviewer)
-                rotation[ref]=time.time()
+                if rotation.get(ref)!=-1:
+                    rotation[ref]=-1
+                    rotation_dirty=True
                 active[ref]=(pool.submit(process,pid,ref,day,reviewer,task_cfg,selected,ledger),slot)
                 slots.remove(slot)
+            if rotation_dirty:
+                worker.write(rotation_path,rotation)
+                rotation_dirty=False
             worker.write(out/'latest.json',dict(started=started,heartbeat=str(now),through=str(end),planning=planning is not None,paused=len(paused),
                 review_models=review_models,backfill_generators=list(hashes),daily_model=generator.model,
                 planned_routes=[dict(generator=g,reviewer=r) for g,r in routes.values()],
                 output_tokens=dict(daily=generator.daily_max_tokens,
                     chapter=generator.summary_max_tokens,review=worker.p.gate.review_request_parameters(cfg)['max_tokens']),
-                review_chars=worker.p.gate.review_char_limit(),day_limit=limit,day_ceiling=ceiling,priority='latest_source_first_30d',
+                review_chars=worker.p.gate.review_char_limit(),day_limit=limit,day_ceiling=ceiling,priority='whole_chart_latest_source_30d',
                 active_source_dates=active_source_dates(working),
+                active_days_remaining=sorted(len(work[3]) for work in working.values()),
                 cohort_start=str(end-dt.timedelta(days=29)) if end else None,
-                next_source={k:str(dt.date.fromordinal(-v[-1][0])) if v else None for k,v in queues.items()},
+                next_source={k:str(dt.date.fromordinal(-v[-1][1])) if v else None for k,v in queues.items()},
                 active={name:sum(s[0]==name for s in assigned.values()) for name in queues},
                 queued={k:len(v) for k,v in queues.items()},counts=counts,corrections=stats))
             time.sleep(1)

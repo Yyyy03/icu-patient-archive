@@ -223,14 +223,14 @@ def test_no_history_reservation_ahead_of_more_recent_source():
     assert service.choose_lane('daily',queues) is None
 
 
-def test_final_source_date_beats_missing_day_and_continuation(monkeypatch):
+def test_final_source_date_beats_missing_day_for_new_charts(monkeypatch):
     monkeypatch.setattr(service.job.sync,'patient_log_reference',lambda x:x)
     end=dt.date(2026,12,28)
     early=dt.date(2026,9,1)
     last_week=end-dt.timedelta(days=7)
     groups={'active':[early,end],'old':[last_week],'new':[early],'next':[early]}
     latest={'active':end,'old':last_week,'new':end-dt.timedelta(days=1),'next':end}
-    queues=service.partition(groups,{'active','next'},{'old':set()},{'next'},set(),{'old':-1},latest)
+    queues=service.partition(groups,{'active','next'},{'old':set()},{'next'},set(),{'old':1},latest)
     slots=[('first','other'),('history','primary'),('daily','primary')]
     order=service.dispatch_order(slots,queues)
     assert order[-1][0]=='first' and slots[0][0]=='first'
@@ -247,7 +247,7 @@ def test_low_limit_recovers_after_throttling():
     assert service.adjust_limit(4,8,None,'published_verified',400,200)==(6,400)
 
 
-def test_continuation_survives_replanning_without_superseding_newer_chart(monkeypatch):
+def test_continuation_survives_replanning_before_starting_new_chart(monkeypatch):
     monkeypatch.setattr(service.job.sync,'patient_log_reference',lambda x:x)
     end=dt.date(2026,12,27)
     old=end-dt.timedelta(days=60)
@@ -260,8 +260,37 @@ def test_continuation_survives_replanning_without_superseding_newer_chart(monkey
     service.enqueue_followup(queues,work,end,'published_verified',rotation)
     refreshed=service.partition({'a':[yesterday],'b':[yesterday],'c':[old,end]},
                                 set('abc'),{},set(),set(),rotation,{'a':yesterday,'b':yesterday,'c':end})
-    assert refreshed['daily'].pop()[-2:]==('c',old)
     assert refreshed['daily'].pop()[-2:]==('a',yesterday)
+    assert refreshed['daily'].pop()[-2:]==('c',old)
+
+
+def test_whole_chart_chronology_across_lanes_and_new_start_limit(monkeypatch):
+    monkeypatch.setattr(service.job.sync,'patient_log_reference',lambda x:x)
+    end=dt.date(2026,12,28)
+    days=[end-dt.timedelta(days=i) for i in (50,46,20,9)]
+    rot={}
+    q=service.partition({'a':[end],'new':[end]}, {'a'}, {},set(),set(),rot)
+    for i in range(1,len(days)):
+        tail=service.enqueue_followup(q,('b','b',days[-1],days[i-1:],False),end,
+                                      'published_verified',rot)
+        assert not service.can_start('first',q,0,4)
+        assert tail==days[i:]
+        assert q[service.choose_lane('daily',q)].pop()[-2:]==('b',days[i])
+    assert not service.enqueue_followup(q,('b','b',days[-1],days[-1:],False),end,
+                                        'published_verified',rot)
+    assert service.choose_lane('history',q)=='daily'
+    assert not service.can_start('first',q,4,4)
+    assert not service.can_start('daily',q,4,4)
+    assert service.can_start('first',q,3,4)
+
+
+def test_equal_latest_prefers_exact_remaining_days_not_old_rotation(monkeypatch):
+    monkeypatch.setattr(service.job.sync,'patient_log_reference',lambda x:x)
+    end=dt.date(2026,12,28)
+    days=[end-dt.timedelta(days=i) for i in range(12)]
+    q=service.partition({'long':days,'short':days[:4]}, {'long','short'}, {},set(),set(),
+                        {'short':999,'long':1})
+    assert q['daily'].pop()[-2:]==('short',days[3])
 
 
 def test_only_previous_output_budget_is_reusable():
