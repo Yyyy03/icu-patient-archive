@@ -194,8 +194,12 @@ def frozen_review_sources(packet,patient_id):
 
 
 def review_slot(item, ids, cfg, model):
-    if model != cfg['model'] and item[2]['publication_context']['kind'] != 'bootstrap':
-        raise ValueError('Only bootstrap charts can use additional reviewers')
+    context=item[2]['publication_context']
+    end=cfg.get('backfill_cutoff')
+    if (model != cfg['model'] and context['kind'] != 'bootstrap'
+            and not p.gate.permitted_backfill_review(context,model,end)):
+        raise ValueError('Additional reviewer outside authorised scope')
+    scope = p.gate.backfill_cutoff.set(end)
     token = p.gate.bootstrap_model.set(model if model != cfg['model'] else None)
     try:
         result = review_one(item, ids, dict(cfg,model=model))
@@ -203,6 +207,7 @@ def review_slot(item, ids, cfg, model):
         return result
     finally:
         p.gate.bootstrap_model.reset(token)
+        p.gate.backfill_cutoff.reset(scope)
 
 
 def review_one(item, ids, cfg):

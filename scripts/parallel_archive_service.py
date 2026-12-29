@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import time
+from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -79,6 +80,10 @@ def packet_for(pid, ref, day, cfg, ledger):
         if ctx['kind']=='daily' and (ctx.get('source_contract')!=job.sync.DAILY_SOURCE_CONTRACT or
                 ctx.get('generation_configuration_sha256') not in cfg['reusable_generation_hashes']):
             continue
+        if ctx['kind']=='daily' and 'generator_hashes' in cfg and (
+                ctx['generation_configuration_sha256'] not in
+                cfg['generator_hashes'].get(ctx.get('daily_generator_model'),())):
+            continue
         c = job.db.connect_database()
         try:
             if not worker.fresh(c,packet,pid):
@@ -111,12 +116,43 @@ def pause_seconds(event, now, failures):
     return 0
 
 
+def generator_pool(cfg, primary):
+    gate=worker.p.gate
+    pool=[primary]
+    if (os.getenv('PATIENT_ARCHIVE_MULTI_BOOTSTRAP')=='1'
+            and cfg['model']==primary.model==gate.SEU_PRIMARY
+            and cfg['base_url'].rstrip('/')==primary.base_url.rstrip('/')==gate.SEU_ENDPOINT):
+        pool.extend(replace(primary,model=name,reasoning_effort='low' if 'qwen' in name else 'none')
+                    for name in gate.BOOTSTRAP_MODELS)
+    return pool
+
+
+def route(pool, turn, end, day, is_update, cooldown, now):
+    """The lane describes patient recency. Only an older absent day is backfill."""
+    primary=pool[0]
+    if day>=end or is_update or len(pool)==1:
+        return primary,primary.model
+    for index in range(len(pool)):
+        generator=pool[(turn+index)%len(pool)]
+        reviewer=(primary.model if generator.model==worker.p.gate.BACKFILL_REVIEWER
+                  else worker.p.gate.BACKFILL_REVIEWER)
+        if max(cooldown.get(generator.model,0),cooldown.get(reviewer,0))<=now:
+            return generator,reviewer
+    # A temporary outage must not stall every other model.
+    if cooldown.get(primary.model,0)<=now:
+        return primary,primary.model
+    return None,None
+
+
 def process(pid,ref,day,model,cfg,generator,ledger):
     item=packet_for(pid,ref,day,cfg,ledger)
+    reused=bool(item)
     if not item:
-        _,failed=job.run_patient(pid,[day],generator,out/'generation.jsonl')
+        diagnostics=dict(generator_model=generator.model,stage='generation')
+        _,failed=job.run_patient(pid,[day],generator,out/'generation.jsonl',
+                                 diagnostics=diagnostics,single_model=bool(cfg.get('backfill_cutoff')))
         if failed:
-            return dict(status='generation_failed')
+            return dict(status='generation_failed',**diagnostics)
         item=packet_for(pid,ref,day,cfg,ledger)
     if not item:
         return dict(status='replan')
@@ -126,9 +162,19 @@ def process(pid,ref,day,model,cfg,generator,ledger):
             and last.get('error_type') == 'ReviewRejected'):
         return dict(status='oversize_deferred')
     if not worker.policy.eligible(last,worker.policy.now(),attempt_limit(last)):
-        return dict(status='deferred',defer_reason=defer_reason(last,worker.policy.now()))
-    if item[2]['publication_context']['kind']!='bootstrap':
+        return dict(status='deferred',defer_reason=defer_reason(last,worker.policy.now()),
+                    previous_error=(last or {}).get('error_type'))
+    context=item[2]['publication_context']
+    # Keep the reviewer for a clinical revision. A failed transport may
+    # switch providers, but cannot reuse a different provider's edits.
+    if (cfg.get('backfill_cutoff') and last and last.get('error_type')=='ReviewRejected'
+            and last.get('reviewer_model') in (cfg['model'],worker.p.gate.BACKFILL_REVIEWER)):
+        model=last['reviewer_model']
+    if context['kind']!='bootstrap' and not worker.p.gate.permitted_backfill_review(
+            context,model,cfg.get('backfill_cutoff')):
         model=cfg['model']
+    if model in cfg.get('cooling_models',()):
+        return dict(status='deferred',defer_reason='reviewer_cooldown')
     # Preserve the full first review. Bound repeats on the same rejected snapshot.
     repeat = bool(last and last.get('error_type')=='ReviewRejected'
                   and worker.policy.attempts_today(last,worker.policy.now()))
@@ -137,6 +183,7 @@ def process(pid,ref,day,model,cfg,generator,ledger):
         event = worker.review_slot(item,{ref:pid},cfg,model)
     finally:
         worker.p.gate.repeat_review.reset(token)
+    event.update(generator_model=context.get('daily_generator_model'),reused_draft=reused)
     if event.get('reason','').startswith(('完整审核请求含引用定位信息超限','完整审核证据超限')):
         event['size_block'] = review_budget()
     return event
@@ -232,6 +279,10 @@ def serve():
         raise RuntimeError('Independent review is required')
     generator=job.sync.load_model_config()
     cfg['reusable_generation_hashes']=job.sync.reusable_generation_hashes(generator)
+    generators=generator_pool(cfg,generator)
+    hashes={g.model:job.sync.reusable_generation_hashes(g) for g in generators}
+    history_cfg=dict(cfg,generator_hashes=hashes,reusable_generation_hashes=frozenset().union(*hashes.values()))
+    turn=0
     c=job.db.connect_database()
     try:
         worker.p.gate.install_database_guard(c)
@@ -248,10 +299,11 @@ def serve():
     last_change=time.monotonic()-120
     slots=[('daily' if i%2==0 else 'history',cfg['model']) for i in range(ceiling)]
     assigned={}
+    routes={}
     working={}
     tails={}
-    if os.getenv('PATIENT_ARCHIVE_MULTI_BOOTSTRAP')=='1' and cfg['base_url'].rstrip('/')=='https://openapi.seu.edu.cn/v1':
-        slots += [('first','glm5.3-flash')]*6+[('first','qwen4-35b-a3b')]*1
+    if len(generators)>1:
+        slots += [('first',cfg['model']),('first',worker.p.gate.BACKFILL_REVIEWER)]
     else:
         slots += [('first',cfg['model'])]*2
     review_models=sorted({model for _,model in slots})
@@ -319,12 +371,14 @@ def serve():
                 except Exception as exc:
                     event=dict(status='error',error_type=type(exc).__name__)
                 lane,started_at=assigned.pop(ref)
+                routes.pop(ref)
                 event.update(patient_ref=ref,lane=lane,at=str(now),elapsed_s=round(time.monotonic()-started_at,1))
                 if event.get('packet_sha256'):
                     backoff=300 if event.get('error_type')=='InternalServerError' else 60
                     worker.save_review_event(ledger,event['packet_sha256'],event,max(backoff,event.get('retry_after_s',0)))
                 job.audit(out/('events_'+str(now.date())+'.jsonl'),{k:event[k] for k in
-                    ('patient_ref','lane','at','elapsed_s','status','defer_reason','http_status','retry_after_s','gateway_elapsed_s','reviewer_model','error_type','packet_sha256') if k in event})
+                    ('patient_ref','lane','at','elapsed_s','status','defer_reason','http_status','retry_after_s','gateway_elapsed_s','reviewer_model','error_type','packet_sha256',
+                     'stage','category','validation_code','generator_model','reused_draft','previous_error') if k in event})
                 lane_counts=counts.setdefault(lane,{})
                 status=event['status']
                 lane_counts[status]=lane_counts.get(status,0)+1
@@ -334,9 +388,10 @@ def serve():
                     if event.get('http_status')==502 and event.get('gateway_elapsed_s',0)>=240:
                         error='SlowGateway'
                     limit,last_change=adjust_limit(limit,ceiling,error,status,time.monotonic(),last_change)
-                if event.get('error_type')=='RateLimitError' or event.get('retry_after_s'):
+                failed_model=event.get('reviewer_model') or event.get('generator_model') or slot[1]
+                if event.get('error_type')=='RateLimitError' or event.get('retry_after_s') or event.get('http_status') in (429,502,503,504):
                     until=time.monotonic()+max(60,event.get('retry_after_s',0))
-                    cooldown[slot[1]]=max(cooldown.get(slot[1],0),until)
+                    cooldown[failed_model]=max(cooldown.get(failed_model,0),until)
                 work=working.pop(ref)
                 key=(ref,work[3][0])
                 if status=='generation_failed':
@@ -371,7 +426,17 @@ def serve():
                 lane=dispatch_lane(preferred,queues,assigned)
                 if lane != 'first' and sum(v[0]!='first' for v in assigned.values())>=limit:
                     continue
-                if fatal or not lane or max(cooldown.get(model,0),next_dispatch.get(model,0))>time.monotonic():
+                if fatal or not lane:
+                    continue
+                pid,day=queues[lane][-1][-2:]
+                older=day<end and day not in archived.get(pid,())
+                selected,reviewer=route(generators,turn,end,day,not older,cooldown,time.monotonic())
+                if not selected:
+                    continue
+                if lane=='first' and older:
+                    reviewer=model
+                if max(cooldown.get(reviewer,0),next_dispatch.get(selected.model,0),
+                       next_dispatch.get(reviewer,0))>time.monotonic():
                     continue
                 *_,ref,pid,day=queues[lane].pop()
                 if ref in active:
@@ -382,12 +447,20 @@ def serve():
                     break
                 working[ref]=(pid,ref,latest[pid],tails[pid],pid not in archived)
                 assigned[ref]=(lane,time.monotonic())
-                next_dispatch[model]=time.monotonic()+1.5
+                task_cfg=cfg
+                if older and lane!='first' and len(generators)>1:
+                    task_cfg=dict(history_cfg,backfill_cutoff=end,
+                                  cooling_models=tuple(k for k,v in cooldown.items() if v>time.monotonic()))
+                    turn+=1
+                next_dispatch[selected.model]=next_dispatch[reviewer]=time.monotonic()+1.5
+                routes[ref]=(selected.model,reviewer)
                 rotation[ref]=time.time()
-                active[ref]=(pool.submit(process,pid,ref,day,model,cfg,generator,ledger),slot)
+                active[ref]=(pool.submit(process,pid,ref,day,reviewer,task_cfg,selected,ledger),slot)
                 slots.remove(slot)
             worker.write(out/'latest.json',dict(started=started,heartbeat=str(now),through=str(end),planning=planning is not None,paused=len(paused),
-                review_models=review_models,output_tokens=dict(daily=generator.daily_max_tokens,
+                review_models=review_models,backfill_generators=list(hashes),daily_model=generator.model,
+                planned_routes=[dict(generator=g,reviewer=r) for g,r in routes.values()],
+                output_tokens=dict(daily=generator.daily_max_tokens,
                     chapter=generator.summary_max_tokens,review=worker.p.gate.review_request_parameters(cfg)['max_tokens']),
                 review_chars=worker.p.gate.review_char_limit(),day_limit=limit,day_ceiling=ceiling,priority='recent_30d_full_chart',
                 cohort_start=str(end-dt.timedelta(days=29)) if end else None,

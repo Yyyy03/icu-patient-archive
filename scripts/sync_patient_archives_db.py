@@ -260,7 +260,7 @@ def stable_sha256(value: Any) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def daily_generation_configuration(config: ModelConfig) -> str:
+def daily_generation_configuration(config: ModelConfig, *, feedback_version="validator-feedback-v3") -> str:
     """Bind draft reuse to behavior and exclude private credentials."""
     return stable_sha256({
         "endpoint":config.base_url,
@@ -277,18 +277,21 @@ def daily_generation_configuration(config: ModelConfig) -> str:
         "reasoning_effort":config.reasoning_effort,
         "timeout_seconds":config.timeout_seconds,
         "request_attempts":config.max_retries,
-        "retry_feedback_version":"validator-feedback-v2",
+        "retry_feedback_version":feedback_version,
     })
 
 
 def reusable_generation_hashes(config: ModelConfig) -> frozenset[str]:
     """Reuse only complete pre-upgrade drafts with the same non-budget settings."""
-    hashes = {daily_generation_configuration(config)}
+    # V3 only gives more precise date repair hints, with unchanged validation.
+    hashes = {daily_generation_configuration(config),
+              daily_generation_configuration(config,feedback_version="validator-feedback-v2")}
     if (config.base_url.rstrip("/") == publication_gate.SEU_ENDPOINT
             and config.model == publication_gate.SEU_PRIMARY
             and config.daily_max_tokens == config.summary_max_tokens == publication_gate.SEU_OUTPUT_TOKENS):
         old = replace(config, daily_max_tokens=16384, summary_max_tokens=16384)
         hashes.add(daily_generation_configuration(old))
+        hashes.add(daily_generation_configuration(old,feedback_version="validator-feedback-v2"))
     return frozenset(hashes)
 
 
@@ -1150,6 +1153,9 @@ def call_json_model(
             if isinstance(exc,ModelOutputError):
                 correction={
                     "单日模型结果包含目标日之外的日期":"只使用目标日和输入原文明确记载的日期。省略没有依据的日期，不推断年月日；只记载时分的保留时分。",
+                    "增量摘要的目标日行日期或格式不正确":"target_day_line 必须以目标日 YYYY-MM-DD 加全角冒号开头，不得用截止日替代目标日。",
+                    "全局趋势未明确写出总结日期":"trend 须写成病情发展趋势：截至YYYY-MM-DD，使用输入规定的截止日，不能用补建日替代。",
+                    "转入后病情未明确写出总结日期":"末行趋势须完整写出截至YYYY-MM-DD，不能用补建日代替截止日。",
                     "单日结果的指标数值或单位与原始输入不符":"重新核对同一指标的原值、单位、标本和时刻，不能借用其他指标的值。",
                     "模型输出已截断，拒绝写入不完整内容":"删除重复描述，保留全部关键事件、时间、数值、单位、标本、执行状态及去向，确保所有字段完整闭合。",
                     "转入后病情末行不是病情发展趋势":"最后单独一行以病情发展趋势：开头，明确截止日期，其后不得追加段落。",
@@ -1214,7 +1220,11 @@ def call_json_model(
                 raise tagged_error
             raise last_error
     error_type = type(last_error).__name__ if last_error else "UnknownError"
-    raise SyncError(f"模型请求在有限重试后失败（{error_type}）") from None
+    failure=SyncError(f"模型请求在有限重试后失败（{error_type}）")
+    failure.http_status=getattr(last_error,"status_code",None)
+    failure.gateway_elapsed_s=round(time.monotonic()-started,2)
+    failure.retry_after_s=publication_gate.retry_after_seconds(last_error)
+    raise failure from None
 
 
 def validate_daily_model_output(

@@ -28,6 +28,21 @@ from contextvars import ContextVar
 BOOTSTRAP_MODELS = ('glm5.3-flash','qwen4-35b-a3b')
 repeat_review = ContextVar("repeat_review", default=False)
 bootstrap_model = ContextVar('bootstrap_model', default=None)
+backfill_cutoff = ContextVar('backfill_cutoff', default=None)
+BACKFILL_REVIEWER = 'qwen4-35b-a3b'
+
+
+def permitted_backfill_review(context, model, end):
+    """Only the continuous worker may opt into review of a prior missing day."""
+    if (not isinstance(end, dt.date) or model != BACKFILL_REVIEWER
+            or context.get('kind') != 'daily' or context.get('review_scope') != INCREMENTAL_SCOPE
+            or context.get('daily_generator_model') not in {SEU_PRIMARY,'glm5.3-flash'}
+            or not context.get('generation_configuration_sha256') or not context.get('source_contract')):
+        return False
+    try:
+        return dt.date.fromisoformat(context['target_date']) < end
+    except (ValueError, KeyError, TypeError):
+        return False
 
 
 def review_origin(model):

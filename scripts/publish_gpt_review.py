@@ -151,8 +151,9 @@ def publish(connection, packet, decision):
     if packet['evidence_sha256']!=gate.source_hash(packet['sources']) or packet['candidate_sha256']!=gate.source_hash(packet['candidate']):
         raise gate.ReviewRejected('审核证据或候选正文被改变')
     reviewer=decision.get('reviewer_model','codex-gpt-current')
-    if reviewer in gate.BOOTSTRAP_MODELS and packet.get('publication_context',{}).get('kind')!='bootstrap':
-        raise gate.ReviewRejected('Additional reviewers are restricted to bootstrap charts')
+    extra_backfill=reviewer in gate.BOOTSTRAP_MODELS and packet.get('publication_context',{}).get('kind')!='bootstrap'
+    if extra_backfill and not gate.permitted_backfill_review(packet['publication_context'],reviewer,gate.backfill_cutoff.get()):
+        raise gate.ReviewRejected('Additional reviewer outside authorised scope')
     is_deepseek=reviewer in gate.DEEPSEEK_MODELS
     if is_deepseek and (gate.review_config().get('backend')!='deepseek_api' or reviewer!=gate.review_config()['model'] or decision.get('review_origin')!=gate.review_origin(reviewer)):
         raise gate.ReviewRejected('DeepSeek审核来源与当前配置不匹配')
@@ -186,6 +187,15 @@ def publish(connection, packet, decision):
     daily=db.fetch_patient_daily_archives(connection,pid)
     raw=sync.fetch_patient_history_rows(connection,[pid])
     context=packet['publication_context']
+    if extra_backfill:
+        end=gate.backfill_cutoff.get()
+        target=context['target_date']
+        now=dt.datetime.now(dt.timezone(dt.timedelta(hours=8)))
+        cutoff=now.date()-dt.timedelta(days=1 if now.hour>=8 else 2)
+        if (end!=cutoff or context.get('source_contract')!=sync.DAILY_SOURCE_CONTRACT
+                or any(str(r['archive_date'])[:10]==target for r in daily)
+                or not any(str(end-dt.timedelta(days=29))<=str(r['date'])[:10]<=str(end) for r in raw)):
+            raise gate.ReviewRejected('补建范围或目标日期发生变化，须重新排队')
     expected_raw=raw
     if context['kind']=='bootstrap':
         expected_raw=[r for r in raw if str(r.get('date',''))[:10]<=context['target_date']]

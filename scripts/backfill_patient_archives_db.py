@@ -247,7 +247,30 @@ def generation_category(exc):
     return "other"
 
 
-def run_patient(patient_id, dates, config, log):
+def failure_details(exc):
+    # Only fixed codes leave the worker. Do not persist raw model exceptions.
+    date_checks={
+        "单日模型结果包含目标日之外的日期":"daily_unbound_date",
+        "增量摘要的目标日行日期或格式不正确":"day_line_format",
+        "增量摘要的目标日行包含未知日期":"day_line_unknown_date",
+        "增量摘要合并后日期缺失、重复或顺序错误":"merged_dates",
+        "转入后病情逐日日期缺失、重复或顺序错误":"chapter_dates",
+        "转入后病情未明确写出总结日期":"chapter_cutoff",
+        "转入后病情包含每日档案之外的日期":"chapter_unknown_date",
+        "全局趋势未明确写出总结日期":"trend_cutoff",
+        "全局趋势包含每日档案之外的日期":"trend_unknown_date",
+    }
+    info=dict(category=generation_category(exc),error_type=type(exc).__name__)
+    if str(exc) in date_checks:
+        info['validation_code']=date_checks[str(exc)]
+    for key in ('http_status','gateway_elapsed_s','retry_after_s'):
+        value=getattr(exc,key,None)
+        if isinstance(value,(float,int)):
+            info[key]=value
+    return info
+
+
+def run_patient(patient_id, dates, config, log, *, diagnostics=None, single_model=False):
     conn = client = http = None
     completed = 0
     try:
@@ -263,7 +286,8 @@ def run_patient(patient_id, dates, config, log):
                 reuse_pending_review(conn, patient_id, day, raw, existing, config)
                 if client is None:
                     client, http = sync.create_model_client(config)
-                result = sync.sync_one_patient_with_fallback(
+                generate = sync.sync_one_patient if single_model else sync.sync_one_patient_with_fallback
+                result = generate(
                     db, conn, client, config, patient_id, day, raw, force=True,
                 )
                 completed += 1
@@ -275,11 +299,17 @@ def run_patient(patient_id, dates, config, log):
                 return completed, 0
             except Exception as exc:
                 rollback_quietly(conn)
-                audit(log, {"patient_ref": sync.patient_log_reference(patient_id), "date": day, "status": "failed", "error_type": type(exc).__name__, "category": generation_category(exc)})
+                details=failure_details(exc)
+                if diagnostics is not None:
+                    diagnostics.update(details)
+                audit(log, {"patient_ref": sync.patient_log_reference(patient_id), "date": day, "status": "failed", **details})
                 return completed, 1
         return completed, 0
     except Exception as exc:
-        audit(log, {"patient_ref": sync.patient_log_reference(patient_id), "status": "failed", "error_type": type(exc).__name__, "category": generation_category(exc)})
+        details=failure_details(exc)
+        if diagnostics is not None:
+            diagnostics.update(details)
+        audit(log, {"patient_ref": sync.patient_log_reference(patient_id), "status": "failed", **details})
         return completed, 1
     finally:
         for resource in (client, http, conn):

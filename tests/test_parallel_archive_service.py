@@ -245,7 +245,9 @@ def test_only_previous_output_budget_is_reusable():
                          300,2,1,32768,32768,200000)
     old=replace(cfg,daily_max_tokens=16384,summary_max_tokens=16384)
     valid=sync.reusable_generation_hashes(cfg)
-    assert valid=={sync.daily_generation_configuration(c) for c in (cfg,old)}
+    assert valid=={sync.daily_generation_configuration(c,feedback_version=v)
+                   for c in (cfg,old) for v in ('validator-feedback-v2','validator-feedback-v3')}
+    assert sync.daily_generation_configuration(cfg,feedback_version='unknown') not in valid
     for other in [replace(old,max_input_chars=80000),replace(old,model='DeepSeek-V4-Flash'),
                   replace(old,base_url='https://example.invalid'),replace(old,daily_max_tokens=8192)]:
         assert sync.daily_generation_configuration(other) not in valid
@@ -258,3 +260,89 @@ def test_three_seu_review_models_use_higher_output_cap():
         assert params['model']==model and params['max_tokens']==32768
     assert 'DeepSeek-V4-Flash' in gate.DEEPSEEK_MODELS
     assert 'DeepSeek-V4-Flash' not in gate.DEEPSEEK_ENDPOINT_MODELS[gate.SEU_ENDPOINT]
+
+
+def mixed_pool(monkeypatch):
+    gate=service.worker.p.gate
+    primary=service.job.sync.ModelConfig(gate.SEU_ENDPOINT,'test',gate.SEU_PRIMARY,
+                                        300,2,1,32768,32768,200000)
+    cfg=dict(model=primary.model,base_url=primary.base_url)
+    monkeypatch.setenv('PATIENT_ARCHIVE_MULTI_BOOTSTRAP','1')
+    return service.generator_pool(cfg,primary)
+
+
+def test_rotate_generation_only_for_prior_missing_days(monkeypatch):
+    pool=mixed_pool(monkeypatch)
+    end=dt.date(2026,12,28)
+    prior=end-dt.timedelta(days=41)
+    assert [x.model for x in pool]==['DeepSeek-V4.1-Flash','glm5.3-flash','qwen4-35b-a3b']
+    assert [x.reasoning_effort for x in pool]==['none','none','low']
+    for index,g in enumerate(pool):
+        gen,review=service.route(pool,index,end,prior,False,{},0)
+        assert gen==g and review!=g.model and review in (pool[0].model,pool[2].model)
+        for day,existing in [(end,False),(prior,True),(end,True)]:
+            assert service.route(pool,index,end,day,existing,{},0)==(pool[0],pool[0].model)
+    assert service.route(pool,1,end,prior,False,{pool[1].model:80},50)[0]==pool[2]
+    assert service.route(pool,1,end,prior,False,{pool[2].model:80},50)==(pool[0],pool[0].model)
+    assert service.route(pool,0,end,prior,False,{g.model:80 for g in pool},50)==(None,None)
+
+
+def test_backfill_review_binding_and_scope_cleanup(monkeypatch):
+    import pytest
+    w=service.worker
+    gate=w.p.gate
+    end=dt.date(2026,12,28)
+    ctx=dict(kind='daily',target_date='2026-12-27',daily_generator_model=gate.SEU_PRIMARY,
+             review_scope=gate.INCREMENTAL_SCOPE,source_contract=service.job.sync.DAILY_SOURCE_CONTRACT,
+             generation_configuration_sha256='test')
+    cfg=dict(model=gate.SEU_PRIMARY,backfill_cutoff=end)
+    def check(*args):
+        assert gate.backfill_cutoff.get()==end
+        assert gate.bootstrap_model.get()==gate.BACKFILL_REVIEWER
+        raise RuntimeError('test')
+    monkeypatch.setattr(w,'review_one',check)
+    item=(None,None,dict(publication_context=ctx),'key')
+    with pytest.raises(RuntimeError):
+        w.review_slot(item,{},cfg,gate.BACKFILL_REVIEWER)
+    assert gate.backfill_cutoff.get() is None and gate.bootstrap_model.get() is None
+    for change in [dict(target_date=str(end)),dict(kind='historical'),dict(review_scope='other'),
+                   dict(daily_generator_model=gate.BACKFILL_REVIEWER),dict(source_contract=None)]:
+        assert not gate.permitted_backfill_review(dict(ctx,**change),gate.BACKFILL_REVIEWER,end)
+    assert not gate.permitted_backfill_review(ctx,'glm5.3-flash',end)
+    assert not gate.permitted_backfill_review(ctx,gate.BACKFILL_REVIEWER,None)
+
+
+def test_generation_diagnostics_no_raw_error_text():
+    job=service.job
+    assert job.failure_details(job.sync.ModelOutputError('全局趋势未明确写出总结日期'))['validation_code']=='trend_cutoff'
+    assert job.failure_details(job.sync.ModelOutputError('增量摘要的目标日行包含未知日期'))['validation_code']=='day_line_unknown_date'
+    exc=job.sync.SyncError('InternalServerError private')
+    exc.http_status=502
+    result=job.failure_details(exc)
+    assert result['category']=='gateway' and result['http_status']==502 and 'private' not in str(result)
+
+
+def test_reuse_and_review_routing_preserves_limits(monkeypatch):
+    gate=service.worker.p.gate
+    pool=mixed_pool(monkeypatch)
+    day=dt.date(2026,12,27)
+    cfg=dict(model=gate.SEU_PRIMARY,backfill_cutoff=day+dt.timedelta(days=1))
+    ctx=dict(kind='daily',target_date=str(day),daily_generator_model=gate.SEU_PRIMARY,
+             review_scope=gate.INCREMENTAL_SCOPE,source_contract=service.job.sync.DAILY_SOURCE_CONTRACT,
+             generation_configuration_sha256='test')
+    monkeypatch.setattr(service,'packet_for',lambda *a:(None,None,dict(publication_context=ctx),'k'))
+    monkeypatch.setattr(service.worker,'review_slot',lambda *a:dict(status='reviewed',reviewer_model=a[-1]))
+    def run(last):
+        return service.process('p','p',day,gate.BACKFILL_REVIEWER,cfg,pool[0],{'k':last})
+    last=dict(error_type='ReviewRejected',reviewer_model=gate.SEU_PRIMARY,
+              attempt_date=service.worker.policy.now().astimezone(service.worker.policy.TZ).date().isoformat(),
+              attempts_today=1)
+    assert run(last)['reviewer_model']==gate.SEU_PRIMARY
+    assert run(dict(last,error_type='InternalServerError'))['reviewer_model']==gate.BACKFILL_REVIEWER
+    assert run(dict(last,attempts_today=3))['defer_reason']=='daily_limit'
+    assert run(dict(last,status='readback_failed'))['defer_reason']=='publication_guard'
+    cfg['cooling_models']=(gate.SEU_PRIMARY,)
+    assert run(last)['defer_reason']=='reviewer_cooldown'
+    cfg.pop('cooling_models')
+    ctx.update(daily_generator_model=gate.BACKFILL_REVIEWER)
+    assert run(None)['reviewer_model']==gate.SEU_PRIMARY
