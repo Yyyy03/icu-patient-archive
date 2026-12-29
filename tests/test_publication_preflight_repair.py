@@ -137,3 +137,37 @@ def test_current_contract_authenticates_both_native_rounds_before_publication(mo
     path.write_text('{}',encoding='utf-8')
     with pytest.raises(gate.ReviewRejected):publisher.api_provenance(packet,decision,candidate)
     with pytest.raises(gate.ReviewRejected):publisher.api_provenance(packet,{},candidate)
+
+
+@pytest.mark.parametrize('heading',['转入原因','转入前病情','转入前病情及转入原因'])
+def test_section_title_is_preserved_without_truncation(heading):
+    draft={'chapter5':{'first_section_type':heading,'transfer_before_or_reason':'完整病情'}}
+    packet={'publication_context':{'kind':'bootstrap'},'candidate':draft}
+    req,validate=job.publication_rules([],packet)
+    assert 'first_section_type' in req and not validate(draft)
+    for suffix in ['：含病情','病'*102]:
+        altered=copy.deepcopy(draft)
+        altered['chapter5']['first_section_type']+=suffix
+        original=copy.deepcopy(altered)
+        assert validate(altered) and publisher.section_title_error(packet,altered)
+        assert altered==original
+
+
+def test_approved_oversize_heading_rejected_before_starting_writes(monkeypatch):
+    draft={'chapter5':{'first_section_type':'转入原因','transfer_before_or_reason':'完整病情',
+                       'post_transfer_condition':'病程摘要','transfer_exam_results':'检查结果'}}
+    sources=[{'source_id':'raw','text':'原始资料'}]
+    packet=dict(version=gate.VERSION,candidate=draft,sources=sources,publication_context={'kind':'bootstrap'},
+                evidence_sha256=gate.source_hash(sources),candidate_sha256=gate.source_hash(draft))
+    wrong=copy.deepcopy(draft)
+    wrong['chapter5']['first_section_type']+='病'*102
+    coverage={'chapter5.'+k:[dict(source_id='raw',quote='原始资料')] for k in draft['chapter5']}
+    rounds=[dict(verdict='revise',candidate=wrong,coverage=coverage,issues=['修订']),
+            dict(verdict='approved',candidate=wrong,coverage=coverage,issues=[])]
+    monkeypatch.setattr(gate,'review_config',lambda:dict(backend='deepseek_api',model=gate.SEU_PRIMARY))
+    decision=dict(packet_sha256=gate.source_hash(packet),reviewer_model=gate.SEU_PRIMARY,
+                  review_origin='deepseek_api',rounds=rounds)
+    conn=Mock()
+    with pytest.raises(gate.ReviewRejected,match='first_section_type'):
+        publisher.publish(conn,packet,decision)
+    conn.cursor.assert_not_called()

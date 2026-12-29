@@ -126,6 +126,25 @@ def api_provenance(packet,decision,candidate):
     return result
 
 
+def section_title_error(packet, candidate):
+    """The first section is a Word heading, not a free-text medical field."""
+    from import_patient_archives_to_db import FIRST_SECTION_TYPES
+    original=packet.get('candidate',{}).get('chapter5',{})
+    fields=candidate.get('chapter5',{})
+    if 'first_section_type' not in original and 'first_section_type' not in fields:
+        return None
+    title=fields.get('first_section_type')
+    expected=original.get('first_section_type')
+    # Older database headings may predate the Word template. Leave a valid
+    # stored heading untouched on incremental updates, never expand it.
+    if (packet.get('publication_context',{}).get('kind')!='bootstrap'
+            and title==expected and isinstance(title,str) and 0<len(title)<=64):
+        return None
+    if title not in FIRST_SECTION_TYPES or (expected in FIRST_SECTION_TYPES and title!=expected):
+        return 'first_section_type 只能是原有规范标题，转入前病情和原因应完整写入 transfer_before_or_reason，禁止截断。'
+    return None
+
+
 def publish(connection, packet, decision):
     if packet.get('version')!=gate.VERSION or decision.get('packet_sha256')!=gate.source_hash(packet):
         raise gate.ReviewRejected('审核文件版本或待审稿哈希不匹配')
@@ -155,6 +174,8 @@ def publish(connection, packet, decision):
     if is_deepseek and len(rounds)<2:
         raise gate.ReviewRejected('DeepSeek须独立二次请求复核精确稿')
     if not approved or gate.local_gate(candidate): raise gate.ReviewRejected('最终稿没有通过全部质量门禁')
+    title_error=section_title_error(packet,candidate)
+    if title_error: raise gate.ReviewRejected(title_error)
     provenance=api_provenance(packet,decision,candidate) if is_deepseek else {}
     pid=resolve_patient(connection,packet['patient_ref'])
     # Recheck evidence and published snapshot inside the publication transaction.

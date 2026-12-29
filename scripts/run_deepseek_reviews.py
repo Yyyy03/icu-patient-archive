@@ -165,7 +165,11 @@ def publication_rules(before, packet):
             '纠正仍沿用的旧值、单位、时间和执行状态，保留其他日期有依据的事实及最新截止日。'
             '来源冲突或无法确认的关键变化须阻断并注明原因。'
         )
+    if context.get('kind')=='bootstrap':
+        requirements['first_section_type']='只保留原有栏目标题。所有病情、时间和转入背景均应完整写入相应正文，禁止写入标题或截断。'
     def validate(candidate):
+        title_error=p.section_title_error(packet,candidate)
+        if title_error:return [title_error]
         if not dates:return []
         text=candidate['chapter5']['post_transfer_condition']
         try:
