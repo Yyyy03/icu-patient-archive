@@ -41,7 +41,7 @@ SOURCE_TABLE = "patient_info"
 from raw_lab_observations import extract_raw_lab_observations
 from source_fact_checks import measurement_mismatches
 
-DAILY_PROMPT_VERSION = "daily-raw-facts-five-blocks-v2"
+DAILY_PROMPT_VERSION = "daily-raw-facts-five-blocks-v3"
 DAILY_SOURCE_CONTRACT = "target-day-raw-facts-v2"
 DAILY_GROUP_INPUT_CHARS = 16000
 SUMMARY_PROMPT_VERSION = "post-transfer-daily-lines-v2"
@@ -76,6 +76,25 @@ NO_RECORD = "未见有效记录。"
 MISSING_TRANSFER_CONTEXT = "原始记录未提供可确认的转入前资料或转入原因。"
 MISSING_TRANSFER_EXAMS = "原始记录未提供可确认的转入科室问诊、体检及重要检查结果。"
 DATE_RE = re.compile(r"(?<!\d)(\d{4}-\d{2}-\d{2})(?!\d)")
+# Full year first only. A lab ratio, clock or MM-DD cannot supply a year.
+EXPLICIT_DATE_RE = re.compile(
+    r"(?<!\d)((?:19|20)\d{2})(?:([./-])(\d{1,2})\2(\d{1,2})(?!\d)"
+    r"|年(\d{1,2})月(\d{1,2})日)"
+)
+
+
+def explicit_dates(text):
+    """Compare equivalent calendar labels without changing source or candidate."""
+    dates={m[1] for m in DATE_RE.finditer(text)}
+    for m in EXPLICIT_DATE_RE.finditer(text):
+        try:
+            day=dt.date(int(m[1]),int(m[3] or m[5]),int(m[4] or m[6]))
+        except ValueError:
+            continue
+        dates.add(day.isoformat())
+    return dates
+
+
 DIRECT_IDENTIFIER_RE = re.compile(
     r"(?P<label>姓名|患者姓名|住院号|病案号|patient_id|身份证(?:号)?|"
     r"手机(?:号)?|联系电话|家庭住址|联系地址|床位号|床号)"
@@ -260,7 +279,7 @@ def stable_sha256(value: Any) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def daily_generation_configuration(config: ModelConfig, *, feedback_version="validator-feedback-v3") -> str:
+def daily_generation_configuration(config: ModelConfig, *, feedback_version="validator-feedback-v4") -> str:
     """Bind draft reuse to behavior and exclude private credentials."""
     return stable_sha256({
         "endpoint":config.base_url,
@@ -278,19 +297,21 @@ def daily_generation_configuration(config: ModelConfig, *, feedback_version="val
         "timeout_seconds":config.timeout_seconds,
         "request_attempts":config.max_retries,
         "retry_feedback_version":feedback_version,
+        **({"date_guidance":DAILY_DATE_GUIDANCE} if feedback_version=="validator-feedback-v4" else {}),
     })
 
 
 def reusable_generation_hashes(config: ModelConfig) -> frozenset[str]:
     """Reuse only complete pre-upgrade drafts with the same non-budget settings."""
-    # V3 only gives more precise date repair hints, with unchanged validation.
+    # Existing bound drafts keep their actual version and still require review.
     hashes = {daily_generation_configuration(config),
+              daily_generation_configuration(config,feedback_version="validator-feedback-v3"),
               daily_generation_configuration(config,feedback_version="validator-feedback-v2")}
     if (config.base_url.rstrip("/") == publication_gate.SEU_ENDPOINT
             and config.model == publication_gate.SEU_PRIMARY
             and config.daily_max_tokens == config.summary_max_tokens == publication_gate.SEU_OUTPUT_TOKENS):
         old = replace(config, daily_max_tokens=16384, summary_max_tokens=16384)
-        hashes.add(daily_generation_configuration(old))
+        hashes.add(daily_generation_configuration(old,feedback_version="validator-feedback-v3"))
         hashes.add(daily_generation_configuration(old,feedback_version="validator-feedback-v2"))
     return frozenset(hashes)
 
@@ -780,6 +801,12 @@ CHAPTER_UPDATE_PROMPT = """根据已整理的目标日五类记录更新第五�
 仅返回JSON的两个字符串字段 target_day_line 和 trend。前者以目标日YYYY-MM-DD：开头。后者为一行，以病情发展趋势：开头并明确写出指定截止日期。"""
 CHAPTER_UPDATE_PROMPT_VERSION = "chapter5-from-target-daily-v1"
 
+DAILY_DATE_GUIDANCE = (
+    "日期逐字段与原文核对。原文仅有 MM-DD HH:mm 时原样保留月日和时分，不补年份；"
+    "仅有时分则保留时分。明确跨夜但无完整日期时用“次日”及原时分，不计算次日年月日。"
+    "有完整年月日则保留原日期，报告、记录、执行时间分别表述。不要用目标日覆盖其他时间。"
+)
+
 def build_daily_messages(
     target_date: dt.date,
     facts: Mapping[str, str],
@@ -794,6 +821,7 @@ def build_daily_messages(
     system = DAILY_SYSTEM_PROMPT
     if tuple(keys)!=tuple(DAILY_JSON_KEYS):
         system = system.rsplit("\n",1)[0] + "\n仅输出包含以下字符串字段的JSON对象：" + "、".join(keys) + "。"
+    system += "\n" + DAILY_DATE_GUIDANCE
     return [
         {"role": "system", "content": system},
         {
@@ -825,18 +853,23 @@ def daily_generation_messages(target_date, facts, identifiers, max_input_chars):
 def generate_daily_sections(client, config, target_date, facts, identifiers):
     sections={}
     def generate(keys,messages):
+        def validate(payload):
+            return validate_daily_model_output(payload,target_date,identifiers,source_facts=facts,keys=keys)
         return call_json_model(client,config,messages,keys,config.daily_max_tokens,
-            validator=lambda payload:validate_daily_model_output(
-                payload,target_date,identifiers,source_facts=facts,keys=keys))
+            validator=validate)
     for keys,messages in daily_generation_messages(target_date,facts,identifiers,config.max_input_chars):
         try:
             sections.update(generate(keys,messages))
-        except ModelOutputError:
+        except ModelOutputError as exc:
             if len(keys)<2:
                 raise
-            # Isolate only the failed group; keep the full source for every field.
+            # Salvage only individually validated siblings from this request.
+            # Missing/invalid JSON still requires the full per-field fallback.
             for key in keys:
                 single=(key,)
+                if key in getattr(exc,"valid_sections",{}):
+                    sections[key]=exc.valid_sections[key]
+                    continue
                 sections.update(generate(single,build_daily_messages(target_date,facts,identifiers,single)))
     return sections
 
@@ -1151,6 +1184,9 @@ def call_json_model(
             # Validator messages are fixed diagnostics. Never include a failed
             # draft or transport error, which may contain sensitive content.
             if isinstance(exc,ModelOutputError):
+                if len(expected_keys)>1 and getattr(exc,"valid_sections",{}) and set(expected_keys)<=set(DAILY_JSON_KEYS):
+                    # Retry just the invalid fields in generate_daily_sections.
+                    raise
                 correction={
                     "单日模型结果包含目标日之外的日期":"只使用目标日和输入原文明确记载的日期。省略没有依据的日期，不推断年月日；只记载时分的保留时分。",
                     "增量摘要的目标日行日期或格式不正确":"target_day_line 必须以目标日 YYYY-MM-DD 加全角冒号开头，不得用截止日替代目标日。",
@@ -1167,8 +1203,10 @@ def call_json_model(
                 if str(exc) in ("单日模型结果包含目标日之外的日期","增量摘要的目标日行包含未知日期","全局趋势包含每日档案之外的日期","转入后病情包含每日档案之外的日期"):
                     correction+="不得自行补全年份、推算跨日日期或把报告日期改作操作日期。"
 
-                    visible_dates=sorted({match.group(1) for message in messages if message.get("role")=="user"
-                                          for match in DATE_RE.finditer(message.get("content",""))})
+                    if getattr(exc,"date_fields",None):
+                        correction+="请重点检查字段 "+"、".join(exc.date_fields)+"。"+DAILY_DATE_GUIDANCE
+                    visible_dates=sorted({date for message in messages if message.get("role")=="user"
+                                          for date in explicit_dates(message.get("content",""))})
                     if visible_dates:
                         correction+="本次请求中可直接核对的完整日期为 "+"、".join(visible_dates)+"。"
                 feedback={"role":"user","content":"上次输出未通过校验。"+correction}
@@ -1180,6 +1218,9 @@ def call_json_model(
                 if getattr(exc,'status_code',None)==429:
                     pause=max(15,pause)
                 time.sleep(max(retry_after,pause))
+    if getattr(last_error,"date_fields",()):
+        # Changing the transport format cannot establish an unsupported date.
+        raise last_error
     if isinstance(last_error, ModelOutputError):
         # A small minority of long clinical answers repeatedly break JSON
         # escaping even though their text is complete.  Make one final request
@@ -1236,23 +1277,26 @@ def validate_daily_model_output(
     keys: Sequence[str] = DAILY_JSON_KEYS,
 ) -> dict[str, str]:
     expected_date = target_date.isoformat()
-    allowed_dates = {expected_date}
-    for source_value in (source_facts or {}).values():
-        allowed_dates.update(match.group(1) for match in DATE_RE.finditer(source_value))
     result = {}
+    date_fields=[]
+    measurement_error=False
     for key in keys:
         value = deidentify_text(values[key], identifiers).strip()
-        foreign_dates = {
-            match.group(1)
-            for match in DATE_RE.finditer(value)
-            if match.group(1) not in allowed_dates
-        }
-        if foreign_dates:
-            raise ModelOutputError("单日模型结果包含目标日之外的日期")
+        allowed_dates = explicit_dates((source_facts or {}).get(key,"")) | {expected_date}
+        if explicit_dates(value) - allowed_dates:
+            date_fields.append(key)
+            continue
         if source_facts and key in {"abnormal_labs_summary", "monitoring_data"}:
             if any(measurement_mismatches(value,[source_facts.get(key,"")])):
-                raise ModelOutputError("单日结果的指标数值或单位与原始输入不符")
+                measurement_error=True
+                continue
         result[key] = value
+    if date_fields or measurement_error:
+        error=ModelOutputError("单日模型结果包含目标日之外的日期" if date_fields
+                               else "单日结果的指标数值或单位与原始输入不符")
+        error.date_fields=tuple(date_fields)
+        error.valid_sections=result
+        raise error
     return result
 
 
@@ -1280,8 +1324,8 @@ def validate_summary_model_output(
     if not re.search(rf"截至\s*{re.escape(expected_dates[-1])}", lines[-1]):
         raise ModelOutputError("转入后病情未明确写出总结日期")
     allowed = set(expected_dates)
-    allowed.update(match.group(1) for match in DATE_RE.finditer(history_text))
-    mentioned = {match.group(1) for match in DATE_RE.finditer(result)}
+    allowed.update(explicit_dates(history_text))
+    mentioned = explicit_dates(result)
     if mentioned - allowed:
         raise ModelOutputError("转入后病情包含每日档案之外的日期")
     return "\n".join(lines)
@@ -1347,8 +1391,8 @@ def validate_global_trend_output(
     if not re.search(rf"截至\s*{re.escape(dates[-1])}", lines[0]):
         raise ModelOutputError("全局趋势未明确写出总结日期")
     allowed = set(dates)
-    allowed.update(match.group(1) for match in DATE_RE.finditer(history_text))
-    mentioned = {match.group(1) for match in DATE_RE.finditer(lines[0])}
+    allowed.update(explicit_dates(history_text))
+    mentioned = explicit_dates(lines[0])
     if mentioned - allowed:
         raise ModelOutputError("全局趋势包含每日档案之外的日期")
     return lines[0]
@@ -1426,12 +1470,8 @@ def validate_incremental_model_output(
         ]
     )
     allowed_dates = set(final_dates)
-    allowed_dates.update(match.group(1) for match in DATE_RE.finditer(history_text))
-    if {
-        match.group(1)
-        for match in DATE_RE.finditer(target_line)
-        if match.group(1) not in allowed_dates
-    }:
+    allowed_dates.update(explicit_dates(history_text))
+    if explicit_dates(target_line) - allowed_dates:
         raise ModelOutputError("增量摘要的目标日行包含未知日期")
     trend = validate_global_trend_output(
         values["trend"],

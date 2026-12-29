@@ -108,6 +108,23 @@ def test_oversize_revision_cannot_be_approved(review):
     assert not Path('output/gpt_review_receipts').exists()
 
 
+def test_failed_shortening_gets_measured_feedback_and_independent_recheck(review,monkeypatch):
+    monkeypatch.setenv('PATIENT_ARCHIVE_REVIEW_MAX_ROUNDS','4')
+    run,seen=review
+    def large(q):
+        r=reply(q,'corrected')
+        r['candidate']['chapter5']['transfer_exam_results']='甲'*1732
+        return r
+    def noop(q):
+        return dict(reply(q,verdict='revise'),issues=['缩短检查栏'])
+    body,receipt=run([large,noop,'verified correction',None])
+    assert seen[1]['over_limit_fields']==seen[2]['over_limit_fields']=={
+        'transfer_exam_results':dict(actual=1732,limit=1600,minimum_reduction=132,suggested_size=1200)}
+    assert any('逐字相同' in msg for msg in seen[2]['local_issues'])
+    assert 'over_limit_fields' not in seen[-1] and seen[-1]['candidate']==body
+    assert [r['verdict'] for r in receipt['rounds']]==['revise','revise','approved']
+
+
 def test_gateway_redaction_and_backoff(tmp_path,monkeypatch):
     monkeypatch.chdir(tmp_path)
     response=httpx.Response(429,request=httpx.Request('POST','https://example.invalid'),

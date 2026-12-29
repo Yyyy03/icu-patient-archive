@@ -394,6 +394,18 @@ def correction_guidance(candidate, requirements):
     return hints
 
 
+def edit_budget(candidate, requirements):
+    """Report measured overflows only. No rewriting or clipping here."""
+    _,days,trend,exam=chapter_lengths(candidate)
+    expected=(requirements or {}).get('expected_archive_dates') or ()
+    trend_limit,exam_limit=chapter_limits(len(expected) or days)
+    return {field:dict(actual=size,limit=limit,minimum_reduction=size-limit,
+                       suggested_size=limit*3//4)
+            for field,size,limit in [('transfer_exam_results',exam,exam_limit),
+                                     ('post_transfer_condition.trend',trend,trend_limit)]
+            if size>limit}
+
+
 def retry_after_seconds(exc):
     from email.utils import parsedate_to_datetime
     headers=getattr(getattr(exc,'response',None),'headers',{})
@@ -629,6 +641,14 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
                 payload=json.loads(messages[-1]['content'])
                 payload['target_date']=publication_context.get('target_date')
                 payload['changed_fields']=[k for k,v in candidate['chapter5'].items() if v!=previous_candidate['chapter5'][k]]
+                budget=edit_budget(candidate,publication_requirements)
+                if budget:
+                    payload['over_limit_fields']=budget
+                    messages[0]['content']+=(
+                        '\n本稿确有超长字段，见 over_limit_fields。对这些字段，精简要求优先于原样保留措辞。'
+                        '按项目归并重复值，保留关键检查时间、标本、单位、数值、重要变化和去向。'
+                        'trend 仅指末行，不可减少逐日行。必须在 candidate 中实际完成修改，'
+                        '不可只在 issues 里描述修改计划。复验后仍无法保全关键事实则 blocked。')
                 messages[-1]['content']=json.dumps(payload,ensure_ascii=False,separators=(',',':'))
             compact=False
             round_lookup=lookup
@@ -693,7 +713,13 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
                     if final_check and not remaining:
                         final_check=False
                         remaining=1
-                    protocol_feedback=['revise 必须列出实质错误且修订正文。重新独立核实，无法解决的关键问题须 blocked，禁止为改变措辞修订。']
+                    protocol_feedback=correction_guidance(candidate,publication_requirements)
+                    if result['candidate']==candidate:
+                        protocol_feedback.append('上次返回的 candidate 与输入逐字相同，所述修改没有出现在正文中。')
+                    else:
+                        protocol_feedback.append('上次修改缺少具体问题说明，请列出对应字段、问题及证据。')
+                    protocol_feedback.append('重新独立核实。存在具体错漏须在完整正文中一次修正并用 revise，'
+                                             '没有实质问题且校验全部通过才可原样 approved，无法解决的关键问题须 blocked。')
                     continue
                 if result['candidate']==initial_candidate or any(r['candidate']==result['candidate'] for r in rounds):
                     if checkpoint: checkpoint.unlink(missing_ok=True)

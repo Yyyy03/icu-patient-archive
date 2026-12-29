@@ -57,7 +57,11 @@ def partition(groups, recent, archived, held, busy, rotation, latest=None):
         day = min(days)
         # Newest source day determines chart priority, never reverse clinical chronology.
         newest = (latest or {}).get(pid) or max(days)
-        queues[lane].append((-newest.toordinal(),rotation.get(ref,0), day in archived.get(pid,()),
+        last=rotation.get(ref,0)
+        # Keep verified continuations first, then close short charts within
+        # the same recency tier. Retain rotation for other ties and long stays.
+        rank=-1 if last==-1 else min(3,len(days))
+        queues[lane].append((-newest.toordinal(),rank,last,day in archived.get(pid,()),
                              len(days), -day.toordinal(), ref, pid, day))
     return {name:sorted(rows,reverse=True) for name,rows in queues.items()}
 
@@ -127,13 +131,17 @@ def generator_pool(cfg, primary):
     return pool
 
 
-def route(pool, turn, end, day, is_update, cooldown, now):
+def route(pool, turn, end, day, is_update, cooldown, now, previous_failure=None):
     """The lane describes patient recency. Only an older absent day is backfill."""
     primary=pool[0]
     if day>=end or is_update or len(pool)==1:
         return primary,primary.model
-    for index in range(len(pool)):
-        generator=pool[(turn+index)%len(pool)]
+    order=[pool[(turn+i)%len(pool)] for i in range(len(pool))]
+    # A retry may use another generator, never a different model for a
+    # previously revised draft or the fixed daily update.
+    if previous_failure:
+        order.sort(key=lambda g:g.model==previous_failure)
+    for generator in order:
         reviewer=(primary.model if generator.model==worker.p.gate.BACKFILL_REVIEWER
                   else worker.p.gate.BACKFILL_REVIEWER)
         if max(cooldown.get(generator.model,0),cooldown.get(reviewer,0))<=now:
@@ -215,7 +223,7 @@ def enqueue_followup(queues, work, end, status, rotation=None):
     # The next dispatch consumes this marker by recording the dispatch time.
     if rotation is not None:
         rotation[ref]=-1
-    queues[lane].append((-newest.toordinal(), -1, False, len(tail),
+    queues[lane].append((-newest.toordinal(), -1, -1, False, len(tail),
                          -tail[0].toordinal(), ref, pid, tail[0]))
     queues[lane].sort(reverse=True)
     return tail
@@ -256,6 +264,19 @@ def adjust_limit(limit, ceiling, error, status, now, last_change):
     return limit, last_change
 
 
+def day_ceiling():
+    return max(4,min(10,int(os.getenv('PATIENT_ARCHIVE_DAY_SLOTS','10'))))
+
+
+def pressure_signal(event):
+    http=event.get('http_status')
+    if http==429:
+        return 'RateLimitError'
+    if http in (502,503,504):
+        return 'SlowGateway' if (event.get('gateway_elapsed_s') or 0)>=240 else 'InternalServerError'
+    return event.get('error_type')
+
+
 def initial_limit(ledger, now, ceiling):
     """Avoid a full burst immediately after a gateway outage."""
     recent=[]
@@ -294,7 +315,7 @@ def serve():
     rotation=json.loads(rotation_path.read_text('utf8')) if rotation_path.exists() else {}
     active={}
     counts={}
-    ceiling=max(4,min(8,int(os.getenv('PATIENT_ARCHIVE_DAY_SLOTS','16'))))
+    ceiling=day_ceiling()
     limit=initial_limit(ledger,worker.policy.now(),ceiling)
     last_change=time.monotonic()-120
     slots=[('daily' if i%2==0 else 'history',cfg['model']) for i in range(ceiling)]
@@ -320,6 +341,7 @@ def serve():
     next_dispatch={}
     paused={}
     failures={}
+    failed_generators={}
     with ThreadPoolExecutor(max_workers=len(slots)+1) as pool:
         while True:
             now=worker.policy.now().astimezone(worker.policy.TZ)
@@ -384,9 +406,7 @@ def serve():
                 lane_counts[status]=lane_counts.get(status,0)+1
                 fatal |= bool(event.get('fatal_configuration'))
                 if lane != 'first':
-                    error=event.get('error_type')
-                    if event.get('http_status')==502 and event.get('gateway_elapsed_s',0)>=240:
-                        error='SlowGateway'
+                    error=pressure_signal(event)
                     limit,last_change=adjust_limit(limit,ceiling,error,status,time.monotonic(),last_change)
                 failed_model=event.get('reviewer_model') or event.get('generator_model') or slot[1]
                 if event.get('error_type')=='RateLimitError' or event.get('retry_after_s') or event.get('http_status') in (429,502,503,504):
@@ -396,8 +416,10 @@ def serve():
                 key=(ref,work[3][0])
                 if status=='generation_failed':
                     failures[key]=failures.get(key,0)+1
+                    failed_generators[key]=event.get('generator_model')
                 else:
                     failures.pop(key,None)
+                    failed_generators.pop(key,None)
                 delay=pause_seconds(event,now,failures.get(key,1))
                 if delay:
                     paused[key]=time.monotonic()+delay
@@ -428,9 +450,10 @@ def serve():
                     continue
                 if fatal or not lane:
                     continue
-                pid,day=queues[lane][-1][-2:]
+                ref,pid,day=queues[lane][-1][-3:]
                 older=day<end and day not in archived.get(pid,())
-                selected,reviewer=route(generators,turn,end,day,not older,cooldown,time.monotonic())
+                selected,reviewer=route(generators,turn,end,day,not older,cooldown,time.monotonic(),
+                                        failed_generators.get((ref,day)))
                 if not selected:
                     continue
                 if lane=='first' and older:

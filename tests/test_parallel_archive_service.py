@@ -245,7 +245,7 @@ def test_only_previous_output_budget_is_reusable():
                          300,2,1,32768,32768,200000)
     old=replace(cfg,daily_max_tokens=16384,summary_max_tokens=16384)
     valid=sync.reusable_generation_hashes(cfg)
-    assert valid=={sync.daily_generation_configuration(c,feedback_version=v)
+    assert valid=={sync.daily_generation_configuration(cfg)} | {sync.daily_generation_configuration(c,feedback_version=v)
                    for c in (cfg,old) for v in ('validator-feedback-v2','validator-feedback-v3')}
     assert sync.daily_generation_configuration(cfg,feedback_version='unknown') not in valid
     for other in [replace(old,max_input_chars=80000),replace(old,model='DeepSeek-V4-Flash'),
