@@ -279,7 +279,7 @@ def stable_sha256(value: Any) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def daily_generation_configuration(config: ModelConfig, *, feedback_version="validator-feedback-v4") -> str:
+def daily_generation_configuration(config: ModelConfig, *, feedback_version="validator-feedback-v5") -> str:
     """Bind draft reuse to behavior and exclude private credentials."""
     return stable_sha256({
         "endpoint":config.base_url,
@@ -297,7 +297,8 @@ def daily_generation_configuration(config: ModelConfig, *, feedback_version="val
         "timeout_seconds":config.timeout_seconds,
         "request_attempts":config.max_retries,
         "retry_feedback_version":feedback_version,
-        **({"date_guidance":DAILY_DATE_GUIDANCE} if feedback_version=="validator-feedback-v4" else {}),
+        **({"date_guidance":DAILY_DATE_GUIDANCE} if feedback_version in ("validator-feedback-v4","validator-feedback-v5") else {}),
+        **({"field_contract":FIELD_CONTRACT} if feedback_version=="validator-feedback-v5" else {}),
     })
 
 
@@ -305,6 +306,7 @@ def reusable_generation_hashes(config: ModelConfig) -> frozenset[str]:
     """Reuse only complete pre-upgrade drafts with the same non-budget settings."""
     # Existing bound drafts keep their actual version and still require review.
     hashes = {daily_generation_configuration(config),
+              daily_generation_configuration(config,feedback_version="validator-feedback-v4"),
               daily_generation_configuration(config,feedback_version="validator-feedback-v3"),
               daily_generation_configuration(config,feedback_version="validator-feedback-v2")}
     if (config.base_url.rstrip("/") == publication_gate.SEU_ENDPOINT
@@ -807,6 +809,12 @@ DAILY_DATE_GUIDANCE = (
     "有完整年月日则保留原日期，报告、记录、执行时间分别表述。不要用目标日覆盖其他时间。"
 )
 
+FIELD_CONTRACT = (
+    "各字段独立整理，不借用其他字段的日期或数值。目标日期仅为归档标签，不给原文时分添加日期前缀。"
+    "以下仅列同名字段原有完整日期，空列表表示禁止新增完整日期。"
+    "跨午夜的月日和时分照抄，保留次日标识，不展开为具体年月日。标本、数值和单位整组照抄，不换算。"
+)
+
 def build_daily_messages(
     target_date: dt.date,
     facts: Mapping[str, str],
@@ -822,6 +830,8 @@ def build_daily_messages(
     if tuple(keys)!=tuple(DAILY_JSON_KEYS):
         system = system.rsplit("\n",1)[0] + "\n仅输出包含以下字符串字段的JSON对象：" + "、".join(keys) + "。"
     system += "\n" + DAILY_DATE_GUIDANCE
+    calendar = {key: sorted(explicit_dates(value)) for key,value in safe_facts.items()}
+    system += "\n" + FIELD_CONTRACT + json.dumps(calendar,ensure_ascii=False)
     return [
         {"role": "system", "content": system},
         {
@@ -1207,7 +1217,7 @@ def call_json_model(
                         correction+="请重点检查字段 "+"、".join(exc.date_fields)+"。"+DAILY_DATE_GUIDANCE
                     visible_dates=sorted({date for message in messages if message.get("role")=="user"
                                           for date in explicit_dates(message.get("content",""))})
-                    if visible_dates:
+                    if visible_dates and not any(FIELD_CONTRACT in m["content"] for m in messages):
                         correction+="本次请求中可直接核对的完整日期为 "+"、".join(visible_dates)+"。"
                 feedback={"role":"user","content":"上次输出未通过校验。"+correction}
                 retry_messages=[*messages,feedback]

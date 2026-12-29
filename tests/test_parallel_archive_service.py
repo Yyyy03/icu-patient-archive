@@ -300,12 +300,24 @@ def test_only_previous_output_budget_is_reusable():
                          300,2,1,32768,32768,200000)
     old=replace(cfg,daily_max_tokens=16384,summary_max_tokens=16384)
     valid=sync.reusable_generation_hashes(cfg)
-    assert valid=={sync.daily_generation_configuration(cfg)} | {sync.daily_generation_configuration(c,feedback_version=v)
+    assert valid=={sync.daily_generation_configuration(cfg),
+                   sync.daily_generation_configuration(cfg,feedback_version='validator-feedback-v4')} | {sync.daily_generation_configuration(c,feedback_version=v)
                    for c in (cfg,old) for v in ('validator-feedback-v2','validator-feedback-v3')}
     assert sync.daily_generation_configuration(cfg,feedback_version='unknown') not in valid
     for other in [replace(old,max_input_chars=80000),replace(old,model='DeepSeek-V4-Flash'),
                   replace(old,base_url='https://example.invalid'),replace(old,daily_max_tokens=8192)]:
         assert sync.daily_generation_configuration(other) not in valid
+
+
+def test_daily_calendar_is_scoped_to_each_requested_field():
+    sync=service.job.sync
+    facts={'orders_execution':'12-31 23:00','progress_record':'2025/12/30'}
+    def instructions(keys):
+        return sync.build_daily_messages(sync.dt.date(2025,12,31),facts,[],keys)[0]['content']
+    system=instructions(tuple(facts))
+    assert '"orders_execution": []' in system
+    assert '"progress_record": ["2025-12-30"]' in system
+    assert '2025-12-30' not in instructions(('orders_execution',))
 
 
 def test_three_seu_review_models_use_higher_output_cap():
