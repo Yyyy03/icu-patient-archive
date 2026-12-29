@@ -125,6 +125,14 @@ def test_failed_shortening_gets_measured_feedback_and_independent_recheck(review
     assert [r['verdict'] for r in receipt['rounds']]==['revise','revise','approved']
 
 
+def test_first_pass_exam_headroom_tracks_expected_dates():
+    candidate=draft('text')
+    candidate['chapter5']['transfer_exam_results']='甲'*1600
+    assert '净增最多0字符' in gate.length_guidance(candidate,{})
+    assert '净增最多400字符' in gate.length_guidance(candidate,{'expected_archive_dates':list(range(14))})
+    assert not gate.local_gate(candidate)
+
+
 def test_gateway_redaction_and_backoff(tmp_path,monkeypatch):
     monkeypatch.chdir(tmp_path)
     response=httpx.Response(429,request=httpx.Request('POST','https://example.invalid'),

@@ -209,6 +209,12 @@ def length_guidance(candidate,requirements):
         note=f'{name}上限{limit}字符，当前{size}字符'
         if size>limit:
             note+=f'，超出{size-limit}字符。合并重复叙述，精简至上限内，禁止截断或删除关键事实'
+        elif name=='transfer_exam_results':
+            note+=(f'，净增最多{limit-size}字符。首次修订前先判断是否确有关键检查遗漏。'
+                   '已在日行或趋势准确体现的检查无需在检查栏重复补写。'
+                   '必须补充时先按同一项目、标本和单位合并重复描述，再写关键时点及变化。'
+                   '引用原文放在 coverage，不把完整检验清单复制进正文。'
+                   '剩余字数不是扩写目标，关键事实与上限无法兼顾时须 blocked')
         details.append(note)
     return '。'.join(details)+'。保留重要异常及其标本、时间、单位与变化，保留重大事件和去向。'
 
