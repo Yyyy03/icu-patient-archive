@@ -230,26 +230,27 @@ def enqueue_followup(queues, work, end, status, rotation=None):
 
 
 def choose_lane(preferred, queues):
-    # Keep bootstrap-only reviewers isolated from daily clinical reviews.
-    # Both daily and historical slots use the same reviewer. Compare the
-    # newest eligible head before falling back to the preferred lane.
-    if preferred != 'first' and queues['daily'] and queues['history']:
-        return min((preferred, 'history' if preferred=='daily' else 'daily'),
-                   key=lambda lane: queues[lane][-1][0])
-    if queues[preferred]:
-        return preferred
-    if preferred != 'first':
-        other = 'history' if preferred == 'daily' else 'daily'
-        if queues[other]:
-            return other
-    return None
+    # Only bootstrap slots can process a first admission. Every other slot
+    # takes the newest eligible chart irrespective of the lane it last served.
+    lanes=('first',) if preferred=='first' else ('daily','history')
+    return min((lane for lane in lanes if queues[lane]),
+               key=lambda lane:queues[lane][-1], default=None)
 
 
-def dispatch_lane(preferred,queues,assigned):
-    if (preferred!='first' and queues['history']
-            and not any(lane=='history' for lane,_ in assigned.values())):
-        return 'history'
-    return choose_lane(preferred,queues)
+def dispatch_order(slots,queues):
+    """Let newer source dates go first when free slots share a model cooldown."""
+    def head(slot):
+        lane=choose_lane(slot[0],queues)
+        return queues[lane][-1] if lane else (float('inf'),)
+    return sorted(slots,key=head)
+
+
+def active_source_dates(working):
+    counts={}
+    for _,_,newest,_,_ in working.values():
+        label=newest.isoformat()
+        counts[label]=counts.get(label,0)+1
+    return dict(sorted(counts.items(),reverse=True))
 
 
 def adjust_limit(limit, ceiling, error, status, now, last_change):
@@ -355,6 +356,11 @@ def serve():
                 else:
                     end=proposed
                     held=worker.source_holds(ledger)|worker.readback_holds(ledger)
+                    # Refresh the ranking date even for reviews spanning a scan.
+                    # Their bound clinical day and evidence must not change.
+                    for ref,work in working.items():
+                        if work[0] in latest:
+                            working[ref]=(*work[:2],latest[work[0]],*work[3:])
                     # A verified continuation queued during this scan must not be
                     # discarded when the older planning snapshot replaces queues.
                     continuations = [row for queue in queues.values() for row in queue
@@ -440,12 +446,9 @@ def serve():
                     queued={k:len(v) for k,v in queues.items()},counts=counts))
                 time.sleep(1)
                 continue
-            # Alternate reserved slots so recovery from throttling cannot starve either queue.
-            slots.sort(key=lambda slot: (sum(v[0]==slot[0] for v in assigned.values()) /
-                ((ceiling+1)//2 if slot[0]=='daily' else ceiling//2)) if slot[0]!='first' else 0)
-            for slot in list(slots):
+            for slot in dispatch_order(slots,queues):
                 preferred,model=slot
-                lane=dispatch_lane(preferred,queues,assigned)
+                lane=choose_lane(preferred,queues)
                 if lane != 'first' and sum(v[0]!='first' for v in assigned.values())>=limit:
                     continue
                 if fatal or not lane:
@@ -485,7 +488,8 @@ def serve():
                 planned_routes=[dict(generator=g,reviewer=r) for g,r in routes.values()],
                 output_tokens=dict(daily=generator.daily_max_tokens,
                     chapter=generator.summary_max_tokens,review=worker.p.gate.review_request_parameters(cfg)['max_tokens']),
-                review_chars=worker.p.gate.review_char_limit(),day_limit=limit,day_ceiling=ceiling,priority='recent_30d_full_chart',
+                review_chars=worker.p.gate.review_char_limit(),day_limit=limit,day_ceiling=ceiling,priority='latest_source_first_30d',
+                active_source_dates=active_source_dates(working),
                 cohort_start=str(end-dt.timedelta(days=29)) if end else None,
                 next_source={k:str(dt.date.fromordinal(-v[-1][0])) if v else None for k,v in queues.items()},
                 active={name:sum(s[0]==name for s in assigned.values()) for name in queues},

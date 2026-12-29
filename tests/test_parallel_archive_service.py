@@ -212,11 +212,37 @@ def test_restart_after_gateway_outage():
     assert service.initial_limit(events,now,16)==8
 
 
-def test_reserve_history_without_using_bootstrap_slots():
+def test_no_history_reservation_ahead_of_more_recent_source():
     queues=dict(history=[(-1,)],daily=[(-3,)],first=[])
-    assert service.dispatch_lane('daily',queues,{})=='history'
-    assert service.dispatch_lane('history',queues,{'r':('history',0)})=='daily'
-    assert service.dispatch_lane('first',queues,{}) is None
+    assert service.choose_lane('daily',queues)=='daily'
+    assert service.choose_lane('history',queues)=='daily'
+    assert service.choose_lane('first',queues) is None
+    queues['daily'].clear()
+    assert service.choose_lane('daily',queues)=='history'
+    queues['history'].clear()
+    assert service.choose_lane('daily',queues) is None
+
+
+def test_final_source_date_beats_missing_day_and_continuation(monkeypatch):
+    monkeypatch.setattr(service.job.sync,'patient_log_reference',lambda x:x)
+    end=dt.date(2026,12,28)
+    early=dt.date(2026,9,1)
+    last_week=end-dt.timedelta(days=7)
+    groups={'active':[early,end],'old':[last_week],'new':[early],'next':[early]}
+    latest={'active':end,'old':last_week,'new':end-dt.timedelta(days=1),'next':end}
+    queues=service.partition(groups,{'active','next'},{'old':set()},{'next'},set(),{'old':-1},latest)
+    slots=[('first','other'),('history','primary'),('daily','primary')]
+    order=service.dispatch_order(slots,queues)
+    assert order[-1][0]=='first' and slots[0][0]=='first'
+    assert queues[service.choose_lane('history',queues)].pop()[-2:]==('active',early)
+    assert service.dispatch_order(slots,queues)[0][0]=='first'
+    assert service.choose_lane('daily',queues)=='history'
+    assert service.choose_lane('first',queues)=='first'
+    assert service.active_source_dates({'x':('active','x',end,[early,end],False),
+        'y':('next','y',end,[early],False)})=={'2026-12-28':2}
+
+
+def test_low_limit_recovers_after_throttling():
     assert service.adjust_limit(6,8,'RateLimitError','held_or_failed',200,0)==(4,200)
     assert service.adjust_limit(4,8,None,'published_verified',400,200)==(6,400)
 
