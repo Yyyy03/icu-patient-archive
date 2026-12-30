@@ -294,6 +294,15 @@ def parallel_gap_index(queue, end, archived):
     return None
 
 
+def auxiliary_pause(event, is_extra):
+    error=pressure_signal(event)
+    if error=='RateLimitError' or event.get('retry_after_s'):
+        return max(120,event.get('retry_after_s') or 0)
+    if is_extra and error in ('SlowGateway','InternalServerError','APITimeoutError'):
+        return 120
+    return 0
+
+
 def pressure_signal(event):
     http=event.get('http_status')
     if http==429:
@@ -440,10 +449,11 @@ def serve():
                 status=event['status']
                 lane_counts[status]=lane_counts.get(status,0)+1
                 fatal |= bool(event.get('fatal_configuration'))
+                pause=auxiliary_pause(event,ref in extra)
+                if auxiliary and pause:
+                    cooldown[auxiliary.model]=max(cooldown.get(auxiliary.model,0),time.monotonic()+pause)
                 if ref in extra:
                     extra.remove(ref)
-                    if pressure_signal(event) in ('SlowGateway','InternalServerError','APITimeoutError','RateLimitError'):
-                        cooldown[auxiliary.model]=max(cooldown.get(auxiliary.model,0),time.monotonic()+120)
                 elif lane != 'first':
                     error=pressure_signal(event)
                     limit,last_change=adjust_limit(limit,primary_ceiling,error,status,time.monotonic(),last_change)
@@ -491,7 +501,7 @@ def serve():
                 if fatal or len(active)>=ceiling or not lane:
                     continue
                 if use_extra:
-                    if not auxiliary or lane=='first' or len(extra)>=2 or limit<6:
+                    if not auxiliary or lane=='first' or len(extra)>=2:
                         continue
                     index=parallel_gap_index(queues[lane],end,archived)
                     if index is None:

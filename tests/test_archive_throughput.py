@@ -54,6 +54,14 @@ def test_scheduling_prefers_continuation_then_closeable_then_rotation(monkeypatc
     assert [q['daily'].pop()[-2] for _ in groups]==['follow','short','long','older']
 
 
+def test_auxiliary_backoff_isolated_except_shared_throttling():
+    slow=dict(http_status=502,gateway_elapsed_s=300)
+    assert service.auxiliary_pause(slow,False)==0
+    assert service.auxiliary_pause(slow,True)==120
+    assert service.auxiliary_pause(dict(http_status=429),False)==120
+    assert service.auxiliary_pause(dict(http_status=503,retry_after_s=360),False)==360
+
+
 def test_parallel_gap_respects_chart_priority_and_updates():
     old=day-dt.timedelta(days=1)
     def row(pid,latest,days,last=0):
