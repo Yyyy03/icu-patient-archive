@@ -301,6 +301,7 @@ def test_only_previous_output_budget_is_reusable():
     old=replace(cfg,daily_max_tokens=16384,summary_max_tokens=16384)
     valid=sync.reusable_generation_hashes(cfg)
     assert valid=={sync.daily_generation_configuration(cfg),
+                   sync.daily_generation_configuration(cfg,feedback_version='validator-feedback-v5'),
                    sync.daily_generation_configuration(cfg,feedback_version='validator-feedback-v4')} | {sync.daily_generation_configuration(c,feedback_version=v)
                    for c in (cfg,old) for v in ('validator-feedback-v2','validator-feedback-v3')}
     assert sync.daily_generation_configuration(cfg,feedback_version='unknown') not in valid
@@ -413,3 +414,25 @@ def test_reuse_and_review_routing_preserves_limits(monkeypatch):
     cfg.pop('cooling_models')
     ctx.update(daily_generator_model=gate.BACKFILL_REVIEWER)
     assert run(None)['reviewer_model']==gate.SEU_PRIMARY
+
+
+def test_shared_clock_retains_order_units_and_missing():
+    sync=service.job.sync
+    rows=["呼吸机类型：12:49 有创通气； 13:00 有创通气；次日00:00 有创通气",
+          "潮气量(设定) ml：12:49 460；13:00 460；次日00:00 420",
+          "吸入氧浓度 %：12:49 60；13:00 未记录；次日00:00 25",
+          "心率：12:49 88；次日00:00 80"]
+    text=sync.compact_monitor("\n".join(rows))
+    assert text.splitlines()==["监测时间：12:49、13:00、次日00:00。","呼吸机类型：均为有创通气。",
+        "潮气量(设定) ml：依次为460；460；420。","吸入氧浓度 %：依次为60；未记录；25。",rows[-1]]
+    assert sync.compact_monitor(text)==text
+    for other in [rows[1].replace("次日",""),rows[1].replace("13:00 460","13:00"),rows[1].replace("13:00","12:59")]:
+        raw=rows[0]+"\n"+other
+        assert sync.compact_monitor(raw)==raw
+
+
+def test_display_labs_keeps_flags_and_source():
+    sync=service.job.sync
+    raw={"abnormal_labs_summary":"钠 147mmol/L 高；Gap 12.1mmol/L 原文未标状态；Lac 1.1mmol/L 正常"}
+    assert sync.display_daily(raw)["abnormal_labs_summary"]=="钠 147mmol/L 高；Gap 12.1mmol/L；Lac 1.1mmol/L 正常"
+    assert "原文未标状态" in raw["abnormal_labs_summary"]

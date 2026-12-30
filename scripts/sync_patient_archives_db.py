@@ -41,7 +41,7 @@ SOURCE_TABLE = "patient_info"
 from raw_lab_observations import extract_raw_lab_observations
 from source_fact_checks import measurement_mismatches
 
-DAILY_PROMPT_VERSION = "daily-raw-facts-five-blocks-v3"
+DAILY_PROMPT_VERSION = "daily-raw-facts-five-blocks-v4"
 DAILY_SOURCE_CONTRACT = "target-day-raw-facts-v2"
 DAILY_GROUP_INPUT_CHARS = 16000
 SUMMARY_PROMPT_VERSION = "post-transfer-daily-lines-v2"
@@ -279,7 +279,7 @@ def stable_sha256(value: Any) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def daily_generation_configuration(config: ModelConfig, *, feedback_version="validator-feedback-v5") -> str:
+def daily_generation_configuration(config: ModelConfig, *, feedback_version="validator-feedback-v6") -> str:
     """Bind draft reuse to behavior and exclude private credentials."""
     return stable_sha256({
         "endpoint":config.base_url,
@@ -297,8 +297,9 @@ def daily_generation_configuration(config: ModelConfig, *, feedback_version="val
         "timeout_seconds":config.timeout_seconds,
         "request_attempts":config.max_retries,
         "retry_feedback_version":feedback_version,
-        **({"date_guidance":DAILY_DATE_GUIDANCE} if feedback_version in ("validator-feedback-v4","validator-feedback-v5") else {}),
-        **({"field_contract":FIELD_CONTRACT} if feedback_version=="validator-feedback-v5" else {}),
+        **({"date_guidance":DAILY_DATE_GUIDANCE} if feedback_version in ("validator-feedback-v4","validator-feedback-v5","validator-feedback-v6") else {}),
+        **({"field_contract":FIELD_CONTRACT} if feedback_version in ("validator-feedback-v5","validator-feedback-v6") else {}),
+        **({"display":DISPLAY_RULE} if feedback_version=="validator-feedback-v6" else {}),
     })
 
 
@@ -306,6 +307,7 @@ def reusable_generation_hashes(config: ModelConfig) -> frozenset[str]:
     """Reuse only complete pre-upgrade drafts with the same non-budget settings."""
     # Existing bound drafts keep their actual version and still require review.
     hashes = {daily_generation_configuration(config),
+              daily_generation_configuration(config,feedback_version="validator-feedback-v5"),
               daily_generation_configuration(config,feedback_version="validator-feedback-v4"),
               daily_generation_configuration(config,feedback_version="validator-feedback-v3"),
               daily_generation_configuration(config,feedback_version="validator-feedback-v2")}
@@ -829,7 +831,7 @@ def build_daily_messages(
     system = DAILY_SYSTEM_PROMPT
     if tuple(keys)!=tuple(DAILY_JSON_KEYS):
         system = system.rsplit("\n",1)[0] + "\n仅输出包含以下字符串字段的JSON对象：" + "、".join(keys) + "。"
-    system += "\n" + DAILY_DATE_GUIDANCE
+    system += "\n" + DAILY_DATE_GUIDANCE + "\n" + DISPLAY_RULE
     calendar = {key: sorted(explicit_dates(value)) for key,value in safe_facts.items()}
     system += "\n" + FIELD_CONTRACT + json.dumps(calendar,ensure_ascii=False)
     return [
@@ -860,6 +862,52 @@ def daily_generation_messages(target_date, facts, identifiers, max_input_chars):
         yield tuple(group),build_daily_messages(target_date,facts,identifiers,group)
 
 
+DISPLAY_RULE = "未标状态的检验只写项目、原值和单位，不添加状态占位语，不推断正常。监测逐项逐行写成“字段名及单位：时分 值；时分 值”，保留每个实际时点、次日标记和缺测，勿自行省略重复值。"
+_POINT = re.compile(r"((?:次日[ \t　]*)?(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?)[ \t　]+(.+)")
+_PLACEHOLDER = re.compile(r"[ \t　]*(?:（原文未标状态）|\(原文未标状态\)|原文未标状态)")
+
+
+def compact_monitor(text):
+    """Share only identical, ordered clock vectors on adjacent complete lines."""
+    output, group = [], []
+    def flush():
+        if len(group) == 1:
+            output.append(group[0][0])
+        elif group:
+            output.append("监测时间：" + "、".join(group[0][2]) + "。")
+            for _, label, _, values in group:
+                if len(set(values)) == 1:
+                    output.append(f"{label}：均为{values[0]}。")
+                else:
+                    output.append(f"{label}：依次为" + "；".join(values) + "。")
+        group.clear()
+
+    for line in text.split("\n"):
+        head = re.fullmatch(r"[ \t　]*([^：:；;\d\n][^：:；;\n]{0,70})[：:](.*)",line)
+        matches = ([_POINT.fullmatch(part.strip()) for part in
+                    re.split("[；;]",head[2].strip().rstrip("。；;"))] if head else [])
+        if len(matches)<2 or not all(matches) or any(
+                re.search(r"\d:\d\d|[。；;]",m[2]) for m in matches):
+            flush()
+            output.append(line)
+            continue
+        times = tuple(re.sub(r"[ \t　]+","",m[1]) for m in matches)
+        if group and times != group[0][2]:
+            flush()
+        group.append((line,head[1].strip(),times,tuple(m[2].strip() for m in matches)))
+    flush()
+    return "\n".join(output)
+
+
+def display_daily(sections):
+    result = dict(sections)
+    if "abnormal_labs_summary" in result:
+        result["abnormal_labs_summary"] = _PLACEHOLDER.sub("",result["abnormal_labs_summary"])
+    if "monitoring_data" in result:
+        result["monitoring_data"] = compact_monitor(result["monitoring_data"])
+    return result
+
+
 def generate_daily_sections(client, config, target_date, facts, identifiers):
     sections={}
     def generate(keys,messages):
@@ -881,7 +929,10 @@ def generate_daily_sections(client, config, target_date, facts, identifiers):
                     sections[key]=exc.valid_sections[key]
                     continue
                 sections.update(generate(single,build_daily_messages(target_date,facts,identifiers,single)))
-    return sections
+    formatted=display_daily(sections)
+    if any(not v.strip() for v in formatted.values()):
+        raise ModelOutputError("日档字段缺少有效内容")
+    return formatted
 
 
 def build_incremental_messages(

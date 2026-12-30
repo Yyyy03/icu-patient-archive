@@ -204,6 +204,8 @@ def reuse_pending_review(connection, patient_id, day, raw, existing, config=None
                           if s["source_id"] == "new_daily:" + day.isoformat())
             draft = (context["daily_draft"] if context["kind"] == "daily"
                      else json.loads(source[source.index("{"):]))
+            if context["kind"] == "daily" and sync.display_daily(draft) != draft:
+                continue
             relevant = ([r for r in raw if str(r.get("date", ""))[:10] <= day.isoformat()]
                         if context["kind"] == "bootstrap" else raw)
             if context["kind"] == "bootstrap":

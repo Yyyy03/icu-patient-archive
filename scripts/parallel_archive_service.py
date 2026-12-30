@@ -85,6 +85,8 @@ def packet_for(pid, ref, day, cfg, ledger):
         if ctx['kind']=='daily' and (ctx.get('source_contract')!=job.sync.DAILY_SOURCE_CONTRACT or
                 ctx.get('generation_configuration_sha256') not in cfg['reusable_generation_hashes']):
             continue
+        if ctx['kind']=='daily' and job.sync.display_daily(ctx.get('daily_draft',{}))!=ctx.get('daily_draft',{}):
+            continue
         if ctx['kind']=='daily' and 'generator_hashes' in cfg and (
                 ctx['generation_configuration_sha256'] not in
                 cfg['generator_hashes'].get(ctx.get('daily_generator_model'),())):
