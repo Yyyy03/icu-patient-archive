@@ -277,7 +277,21 @@ def adjust_limit(limit, ceiling, error, status, now, last_change):
 
 
 def day_ceiling():
-    return max(4,min(10,int(os.getenv('PATIENT_ARCHIVE_DAY_SLOTS','10'))))
+    return max(4,min(12,int(os.getenv('PATIENT_ARCHIVE_DAY_SLOTS','12'))))
+
+
+def parallel_gap_index(queue, end, archived):
+    """Only backfill within the head chart's source date, never skip a continuation."""
+    for i in range(len(queue)-1,-1,-1):
+        row=queue[i]
+        if row[:2]!=queue[-1][:2]:
+            break
+        pid,day=row[-2:]
+        if day<end and day not in archived.get(pid,()):
+            return i
+        if row[0]==0:
+            break
+    return None
 
 
 def pressure_signal(event):
@@ -329,7 +343,10 @@ def serve():
     active={}
     counts={}
     ceiling=day_ceiling()
-    limit=initial_limit(ledger,worker.policy.now(),ceiling)
+    primary_ceiling=min(10,ceiling)
+    limit=initial_limit(ledger,worker.policy.now(),primary_ceiling)
+    auxiliary=next((g for g in generators if g.model=='glm5.3-flash'),None)
+    extra=set()
     last_change=time.monotonic()-120
     slots=[('daily' if i%2==0 else 'history',cfg['model']) for i in range(ceiling)]
     assigned={}
@@ -423,9 +440,13 @@ def serve():
                 status=event['status']
                 lane_counts[status]=lane_counts.get(status,0)+1
                 fatal |= bool(event.get('fatal_configuration'))
-                if lane != 'first':
+                if ref in extra:
+                    extra.remove(ref)
+                    if pressure_signal(event) in ('SlowGateway','InternalServerError','APITimeoutError','RateLimitError'):
+                        cooldown[auxiliary.model]=max(cooldown.get(auxiliary.model,0),time.monotonic()+120)
+                elif lane != 'first':
                     error=pressure_signal(event)
-                    limit,last_change=adjust_limit(limit,ceiling,error,status,time.monotonic(),last_change)
+                    limit,last_change=adjust_limit(limit,primary_ceiling,error,status,time.monotonic(),last_change)
                 failed_model=event.get('reviewer_model') or event.get('generator_model') or slot[1]
                 if event.get('error_type')=='RateLimitError' or event.get('retry_after_s') or event.get('http_status') in (429,502,503,504):
                     until=time.monotonic()+max(60,event.get('retry_after_s',0))
@@ -464,12 +485,28 @@ def serve():
             for slot in dispatch_order(slots,queues):
                 preferred,model=slot
                 lane=choose_lane(preferred,queues)
-                if fatal or not can_start(lane,queues,len(active),limit):
+                regular=len(active)-len(extra)
+                use_extra=regular>=limit
+                index=-1
+                if fatal or len(active)>=ceiling or not lane:
                     continue
-                ref,pid,day=queues[lane][-1][-3:]
+                if use_extra:
+                    if not auxiliary or lane=='first' or len(extra)>=2 or limit<6:
+                        continue
+                    index=parallel_gap_index(queues[lane],end,archived)
+                    if index is None:
+                        continue
+                elif not can_start(lane,queues,regular,limit):
+                    continue
+                ref,pid,day=queues[lane][index][-3:]
                 older=day<end and day not in archived.get(pid,())
-                selected,reviewer=route(generators,turn,end,day,not older,cooldown,time.monotonic(),
-                                        failed_generators.get((ref,day)))
+                if use_extra:
+                    selected,reviewer=auxiliary,worker.p.gate.BACKFILL_REVIEWER
+                    if cooldown.get(selected.model,0)>time.monotonic() or failed_generators.get((ref,day))==selected.model:
+                        continue
+                else:
+                    selected,reviewer=route(generators,turn,end,day,not older,cooldown,time.monotonic(),
+                                            failed_generators.get((ref,day)))
                 if not selected:
                     continue
                 if lane=='first' and older:
@@ -477,7 +514,7 @@ def serve():
                 if max(cooldown.get(reviewer,0),next_dispatch.get(selected.model,0),
                        next_dispatch.get(reviewer,0))>time.monotonic():
                     continue
-                *_,ref,pid,day=queues[lane].pop()
+                *_,ref,pid,day=queues[lane].pop(index)
                 if ref in active:
                     continue
                 if planning is not None:
@@ -490,7 +527,10 @@ def serve():
                 if older and lane!='first' and len(generators)>1:
                     task_cfg=dict(history_cfg,backfill_cutoff=end,
                                   cooling_models=tuple(k for k,v in cooldown.items() if v>time.monotonic()))
-                    turn+=1
+                    if use_extra:
+                        extra.add(ref)
+                    else:
+                        turn+=1
                 next_dispatch[selected.model]=next_dispatch[reviewer]=time.monotonic()+1.5
                 routes[ref]=(selected.model,reviewer)
                 if rotation.get(ref)!=-1:
@@ -506,7 +546,7 @@ def serve():
                 planned_routes=[dict(generator=g,reviewer=r) for g,r in routes.values()],
                 output_tokens=dict(daily=generator.daily_max_tokens,
                     chapter=generator.summary_max_tokens,review=worker.p.gate.review_request_parameters(cfg)['max_tokens']),
-                review_chars=worker.p.gate.review_char_limit(),day_limit=limit,day_ceiling=ceiling,priority='whole_chart_latest_source_30d',
+                review_chars=worker.p.gate.review_char_limit(),day_limit=limit,day_ceiling=ceiling,parallel_gaps=len(extra),priority='whole_chart_latest_source_30d',
                 active_source_dates=active_source_dates(working),
                 active_days_remaining=sorted(len(work[3]) for work in working.values()),
                 cohort_start=str(end-dt.timedelta(days=29)) if end else None,

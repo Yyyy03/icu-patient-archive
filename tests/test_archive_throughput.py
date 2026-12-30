@@ -54,9 +54,25 @@ def test_scheduling_prefers_continuation_then_closeable_then_rotation(monkeypatc
     assert [q['daily'].pop()[-2] for _ in groups]==['follow','short','long','older']
 
 
+def test_parallel_gap_respects_chart_priority_and_updates():
+    old=day-dt.timedelta(days=1)
+    def row(pid,latest,days,last=0):
+        return service.chart_row(pid,pid,latest,days,last,())
+    queue=sorted([row('update',day,[day]),row('gap',day,[old,day]),
+                  row('older',old,[old])],reverse=True)
+    original=list(queue)
+    assert queue[service.parallel_gap_index(queue,day,{})][-2]=='gap'
+    assert service.parallel_gap_index(queue,day,{'gap':{old}}) is None
+    assert queue==original
+    queue.append(row('continue',day,[day],-1))
+    assert service.parallel_gap_index(queue,day,{}) is None
+    queue[-1]=row('continue',day,[old],-1)
+    assert service.parallel_gap_index(queue,day,{})==len(queue)-1
+
+
 def test_ramp_and_backoff_include_generation_errors(monkeypatch):
     monkeypatch.delenv('PATIENT_ARCHIVE_DAY_SLOTS',raising=False)
-    assert service.day_ceiling()==10
+    assert service.day_ceiling()==12
     monkeypatch.setenv('PATIENT_ARCHIVE_DAY_SLOTS','6')
     assert service.day_ceiling()==6
     assert service.initial_limit({},dt.datetime.now(),10)==8
