@@ -376,6 +376,7 @@ _LONG_REVIEWS = BoundedSemaphore(5)
 
 DAILY_REVIEW_POLICY = """增量审核范围与生成一致。目标日为 target_date，生成阶段只写该日一句话与全程趋势。转入栏、检查栏和其他日期继承旧稿。四栏都必须核对并举证，核对不等于重写。
 只在原始证据证明事实错误、重要遗漏、关键冲突或本地硬性校验失败时修改对应内容。逐一核实新增断言的项目、值、标本、单位、时间及执行状态。重要转折、关键阴性、末段变化及去向不得遗漏。旧事实按 previous_chapter5 定位保留，缺少历史原文不等于旧事实错误。新增事实必须有原始证据，不能用 new_daily 或 prepared_day_facts 自证。
+允许摘要不重复日档内未改变判断的常规正常值、相同支持参数和常规执行清单。关键阴性、恶化信号、异常变化、重要剂量及事件仍须核对并保留。可按同标本同时间归并，作用范围清楚时无需重复标签。标点、等义缩写或措辞不影响原意且符合规定格式时不修改。明确区分记录不全和事实错误，修订应仅改必要片段，不在各栏目间来回搬移已有事实。
 按以下边界判定缺陷：
 • “未见有效记录”、空字段、未提供某类记录仅表示该栏目缺资料，不能否定其他原始栏目明确记载的事件。只有同一事项有相互排斥的原始证据才标冲突。医嘱已开与未执行可以同时成立，不能据此虚构冲突或待核。
 • 没有原文异常标志或参考范围时，保留客观数值，不推断升降、病因、诊断、危险程度或治疗效果。原文没有提供的推断和解释不算遗漏。
@@ -628,6 +629,7 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
             rubric=RUBRIC.replace('独立GPT','独立'+cfg['model']) if cfg.get('backend')=='deepseek_api' else RUBRIC
             daily=focused
             if daily:
+                rubric=rubric.replace('纠正病句、截断、重复和不相关内容','纠正影响临床含义的病句、截断或错误归属')
                 rubric+='\n'+DAILY_REVIEW_POLICY+'\n'+length_guidance(candidate,publication_requirements)
             elif (publication_context or {}).get('source_contract'):
                 rubric+='\n核对新增断言的项目、值、标本、单位、时间及执行状态并检查关键遗漏。prepared_day_facts及new_daily不独立证明新增事实。'
@@ -658,7 +660,7 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
                 messages[-1]['content']=json.dumps(payload,ensure_ascii=False,separators=(',',':'))
             compact=False
             round_lookup=lookup
-            if can_compact and use_citation_ids and len(json.dumps(messages,ensure_ascii=False,separators=(',',':')))>min(100000,review_char_limit()):
+            if can_compact and use_citation_ids:
                 kept=compact_segments(evidence,publication_context,segments)
                 if kept is not None:
                     payload=json.loads(messages[-1]['content'])

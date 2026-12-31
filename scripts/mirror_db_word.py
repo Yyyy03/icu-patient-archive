@@ -174,9 +174,17 @@ def run(args):
         q.execute("START TRANSACTION READ ONLY")
         q.execute("SELECT patient_id,content_sha256,summary_through_date FROM icu_disease_summary ORDER BY updated_at DESC")
         summaries = {r["patient_id"]:str(r) for r in q.fetchall()}
-        q.execute("SELECT patient_id,archive_date,content_sha256 FROM icu_daily_archive ORDER BY patient_id,archive_date")
+        q.execute("SELECT COUNT(*) AS n FROM information_schema.views WHERE table_schema=DATABASE() AND table_name='icu_daily_archive_readable'")
+        has_display = bool(q.fetchone()['n'])
+        daily_table = 'icu_daily_archive_readable' if has_display else 'icu_daily_archive'
+        if has_display:
+            q.execute("SELECT patient_id,archive_date,original_content_sha256 AS content_sha256,monitor_display_sha256 FROM icu_daily_archive_readable ORDER BY patient_id,archive_date")
+        else:
+            q.execute("SELECT patient_id,archive_date,content_sha256 FROM icu_daily_archive ORDER BY patient_id,archive_date")
         hashes = defaultdict(list)
         for r in q.fetchall():
+            if not r.get('monitor_display_sha256'):
+                r.pop('monitor_display_sha256',None)
             hashes[r["patient_id"]].append(str(r))
         counts["local_only"] = len(files.keys()-hashes.keys())
         counts["no_summary"] = len(hashes.keys()-summaries.keys())
@@ -205,7 +213,7 @@ def run(args):
                 where = " WHERE patient_id IN (" + ",".join(["%s"]*len(keys)) + ")"
                 q.execute("SELECT * FROM icu_disease_summary"+where, keys)
                 rows = {r["patient_id"]:r for r in q.fetchall()}
-                q.execute("SELECT * FROM icu_daily_archive"+where+" ORDER BY archive_date", keys)
+                q.execute("SELECT * FROM "+daily_table+where+" ORDER BY archive_date", keys)
                 daily = defaultdict(list)
                 for r in q.fetchall():
                     daily[r["patient_id"]].append(r)
@@ -241,4 +249,3 @@ if __name__ == "__main__":
         except Exception as exc:
             print(type(exc).__name__)
             raise SystemExit(1)
-

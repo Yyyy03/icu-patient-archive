@@ -80,9 +80,9 @@ def test_parallel_gap_respects_chart_priority_and_updates():
 
 def test_ramp_and_backoff_include_generation_errors(monkeypatch):
     monkeypatch.delenv('PATIENT_ARCHIVE_DAY_SLOTS',raising=False)
-    assert service.day_ceiling()==12
+    assert service.day_ceiling()==5
     monkeypatch.setenv('PATIENT_ARCHIVE_DAY_SLOTS','6')
-    assert service.day_ceiling()==6
+    assert service.day_ceiling()==5
     assert service.initial_limit({},dt.datetime.now(),10)==8
     assert service.adjust_limit(8,10,None,'published_verified',120,0)==(9,120)
     assert service.adjust_limit(9,10,None,'published_verified',240,120)==(10,240)

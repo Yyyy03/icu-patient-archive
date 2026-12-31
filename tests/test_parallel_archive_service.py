@@ -301,6 +301,7 @@ def test_only_previous_output_budget_is_reusable():
     old=replace(cfg,daily_max_tokens=16384,summary_max_tokens=16384)
     valid=sync.reusable_generation_hashes(cfg)
     assert valid=={sync.daily_generation_configuration(cfg),
+                   sync.daily_generation_configuration(cfg,feedback_version='validator-feedback-v6'),
                    sync.daily_generation_configuration(cfg,feedback_version='validator-feedback-v5'),
                    sync.daily_generation_configuration(cfg,feedback_version='validator-feedback-v4')} | {sync.daily_generation_configuration(c,feedback_version=v)
                    for c in (cfg,old) for v in ('validator-feedback-v2','validator-feedback-v3')}

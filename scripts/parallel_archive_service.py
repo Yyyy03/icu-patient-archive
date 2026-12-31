@@ -267,6 +267,12 @@ def active_source_dates(working):
 
 
 def adjust_limit(limit, ceiling, error, status, now, last_change):
+    if ceiling<=5:
+        if error in ('RateLimitError','SlowGateway','APITimeoutError','InternalServerError') and now-last_change>=60:
+            return max(2,limit-1),now
+        if status=='published_verified' and now-last_change>=300 and limit<ceiling:
+            return limit+1,now
+        return limit,last_change
     if error=='SlowGateway' and now-last_change>=120:
         return max(4,limit-2),now
     if error in ('InternalServerError','APITimeoutError') and now-last_change >= 120 and limit>6:
@@ -279,7 +285,7 @@ def adjust_limit(limit, ceiling, error, status, now, last_change):
 
 
 def day_ceiling():
-    return max(4,min(12,int(os.getenv('PATIENT_ARCHIVE_DAY_SLOTS','12'))))
+    return max(3,min(5,int(os.getenv('PATIENT_ARCHIVE_DAY_SLOTS','5'))))
 
 
 def parallel_gap_index(queue, end, archived):
@@ -354,8 +360,8 @@ def serve():
     active={}
     counts={}
     ceiling=day_ceiling()
-    primary_ceiling=min(10,ceiling)
-    limit=initial_limit(ledger,worker.policy.now(),primary_ceiling)
+    primary_ceiling=ceiling-1 if len(generators)>1 else ceiling
+    limit=min(3,initial_limit(ledger,worker.policy.now(),primary_ceiling))
     auxiliary=next((g for g in generators if g.model=='glm5.3-flash'),None)
     extra=set()
     last_change=time.monotonic()-120
@@ -503,7 +509,7 @@ def serve():
                 if fatal or len(active)>=ceiling or not lane:
                     continue
                 if use_extra:
-                    if not auxiliary or lane=='first' or len(extra)>=2:
+                    if not auxiliary or lane=='first' or len(extra)>=1:
                         continue
                     index=parallel_gap_index(queues[lane],end,archived)
                     if index is None:
@@ -543,7 +549,7 @@ def serve():
                         extra.add(ref)
                     else:
                         turn+=1
-                next_dispatch[selected.model]=next_dispatch[reviewer]=time.monotonic()+1.5
+                next_dispatch[selected.model]=next_dispatch[reviewer]=time.monotonic()+5
                 routes[ref]=(selected.model,reviewer)
                 if rotation.get(ref)!=-1:
                     rotation[ref]=-1
