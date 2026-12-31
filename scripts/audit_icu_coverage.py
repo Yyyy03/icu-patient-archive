@@ -16,6 +16,17 @@ ARRIVAL = re.compile(
     r'|(?:^|[\n，,；;。])\s*(?:患者)?(?:已)?(?:于)?(?P<event>'+STAMP+r')\s*(?:已|正式)?'
     r'(?:转入|收入|入住|入)(?:[A-Z]?ICU|重症医学科|重症监护室)(?=$|[\s,，；;。])', re.I)
 NOTE = re.compile(r'(?:^|[\r\n])\s*#*\s*病程记录[-：: ]*('+STAMP+r')\s*(?:转入记录|入科记录)')
+# Distinguish an actual transfer from the timestamp of a transfer note.
+# These are restricted to explicit event labels and observed completed-event forms.
+ICU_EVENT = re.compile(
+    r'(?:^|[\n，,；;。])\s*转入ICU\s*日期时间\s*[:：]\s*'
+    r'(?P<label>'+STAMP.replace(r'\d{2}[-/年]',r'\d{2}\s*[-/年]')+r')(?=$|[，,。；;\s])'
+    r'|(?:^|[\n，,；;。])\s*(?:患者)?于(?P<care>'+STAMP+r')\s*转入ICU'
+    r'(?:抢救治疗|监护治疗|治疗)[，,。；;]\s*转入后'
+    r'|(?:^|[\n，,；;。])\s*(?:患者)?入科\s*(?:D\d+|第\d+天)[（(](?P<inline>'+STAMP+r')\s*转入ICU[）)]',re.I)
+DAY_CLUE = re.compile(
+    r'(?:^|[\n，,；;。]|(?<!拟)(?<!计划)(?<!建议)(?<!既往)于)(20\d\d[-/年]\d{1,2}[-/月]\d{1,2})日?\s*(?:转入|收入|入)'
+    r'(?:ICU|重症医学科|我科|本科|科)(?=$|[，,。；;\s]|治疗)',re.I)
 ORDINAL = re.compile(r'(?:入科|入ICU|入住ICU)\s*(?:D\s*(\d{1,3})(?![0-9a-z])|第\s*(\d{1,3})\s*天)',re.I)
 DAY = timedelta(days=1)
 
@@ -39,11 +50,20 @@ def extract(row):
     record=dict(day=str(row['date']),source=str(row['info_id']),icu=linked,
                 numbers=sorted(f['住院号']),wards=sorted(wards),kinds=sorted(f['出科类型']),
                 exits=sorted(stamp(v) for v in f['出科时间']),
-                arrivals=[],notes=[],ordinals=[])
+                arrivals=[],notes=[],ordinals=[],day_clues=[])
     for field in ('patient_info','history_illness','operation_record','inspection_visit','chief_complaint'):
         text=row.get(field) or ''
         for m in ARRIVAL.finditer(text):
             record['arrivals'].append([stamp(m.group('label') or m.group('event')),field,m.start()])
+        for m in ICU_EVENT.finditer(text):
+            value=re.sub(r'\s+年','年',m[m.lastgroup])
+            record['arrivals'].append([stamp(value),field,m.start()])
+        for m in DAY_CLUE.finditer(text):
+            try:
+                day=datetime.strptime(re.sub('[年月/]','-',m[1]),'%Y-%m-%d').date()
+            except ValueError:
+                continue
+            record['day_clues'].append(str(day))
         if field=='operation_record':
             record['notes']=sorted({stamp(m[1]) for m in NOTE.finditer(text)})
         if field=='inspection_visit':
@@ -51,11 +71,11 @@ def extract(row):
     return record
 
 
-def collect(through):
+def collect(through, recent_days=None):
     from pymysql.err import OperationalError
     for attempt in range(3):
         try:
-            return _snapshot(through)
+            return _snapshot(through) if recent_days is None else _snapshot(through,recent_days)
         except OperationalError as exc:
             if attempt==2 or exc.args[0] not in (2003,2006,2013,2055):
                 raise
@@ -63,7 +83,7 @@ def collect(through):
             time.sleep(3*(attempt+1))
 
 
-def _snapshot(through):
+def _snapshot(through, recent_days=None):
     import parallel_archive_service as service
     from pymysql.cursors import SSDictCursor
     job=service.job
@@ -72,7 +92,7 @@ def _snapshot(through):
     ledger=json.loads((worker.OUT/'attempts.json').read_text('utf8'))
     holds=worker.source_holds(ledger)|worker.readback_holds(ledger)
     c=job.db.connect_database()
-    profiles=defaultdict(lambda:dict(records=[],archived=[],empty=[],held=False))
+    profiles=defaultdict(lambda:dict(records=[],archived=[],empty=[],held=False,imported=[]))
     # Keep the snapshot consistent with the archive while publication continues.
     try:
         with c.cursor() as cur:
@@ -80,28 +100,37 @@ def _snapshot(through):
             cur.execute('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY')
             cur.execute('SELECT NOW() AS ts')
             ts=str(cur.fetchone()['ts'])
+        scope=''
+        args=(through,)
+        if recent_days is not None:
+            if recent_days<1:
+                raise ValueError('recent_days must be positive')
+            # Only cohort selection is time boxed. Both detail queries include earlier dates.
+            scope=""" AND patient_id IN (SELECT DISTINCT patient_id FROM patient_info
+                     WHERE date BETWEEN %s AND %s AND TRIM(patient_id)<>'')"""
+            args=(through,through-(recent_days-1)*DAY,through)
         with c.cursor(SSDictCursor) as cur:
-            cur.execute("""SELECT patient_id,archive_date,
+            cur.execute("""SELECT patient_id,archive_date,generation_status,
                 COALESCE(LENGTH(TRIM(CONCAT_WS('',orders_execution,rounds_record,progress_record,
                     abnormal_labs_summary,monitoring_data))),0) AS size
-                FROM icu_daily_archive WHERE archive_date<=%s""",(through,))
+                FROM icu_daily_archive WHERE archive_date<=%s"""+scope,args)
             for r in cur:
                 pid=r['patient_id']
                 if not pid:
                     continue
                 profiles[pid]['archived'].append(str(r['archive_date']))
+                if r['generation_status']=='imported':
+                    profiles[pid]['imported'].append(str(r['archive_date']))
                 if not r['size']:
                     profiles[pid]['empty'].append(str(r['archive_date']))
             # Prefilter long fields on the server. Never infer admission from row creation.
             cols=['patient_id','info_id','date','patient_info']
-            for field,terms in [('operation_record',['转入','入科','ICU','重症']),
-                                ('inspection_visit',['入科','ICU','重症']),
-                                ('history_illness',['入科','ICU','重症']),
-                                ('chief_complaint',['入科','ICU','重症'])]:
+            for field in ('operation_record','inspection_visit','history_illness','chief_complaint'):
+                terms=['转入','入科','ICU','重症','入我科','入本科']
                 conditions=' OR '.join(f"LOCATE('{t}', {field})>0" for t in terms)
                 cols.append(f"CASE WHEN {conditions} THEN {field} END AS {field}")
             sql="SELECT "+','.join(cols)+" FROM patient_info WHERE date<=%s AND patient_id IS NOT NULL"
-            cur.execute(sql,(through,))
+            cur.execute(sql+scope,args)
             for r in cur:
                 pid=r['patient_id']
                 if pid:
@@ -175,6 +204,7 @@ def audit_patient(profile, through, shared=()):
         flags.append('病区或住院号未逐日对应')
     exits=flatten(records,'exits')
     arrivals={v[0] for r in records for v in r['arrivals']}
+    day_clues={v for r in records for v in r.get('day_clues',[])}
     stays=profile.get('stays',[])
     if len(stays)>1:
         flags.append('多个ICU来源区间，须分次核对')
@@ -255,16 +285,21 @@ def audit_patient(profile, through, shared=()):
         assert source==expected==archived
     refs=[]
     for r in sorted(records,key=lambda x:(x['day'],x['source'])):
-        if r['arrivals'] or r['exits'] or r['notes'] or r['ordinals']:
+        if r['arrivals'] or r['exits'] or r['notes'] or r['ordinals'] or r.get('day_clues'):
             refs.append(dict(info_id=r['source'],day=r['day'],arrivals=r['arrivals'],exits=r['exits'],
-                             transfer_notes=r['notes'],ordinal=r['ordinals']))
+                             transfer_notes=r['notes'],ordinal=r['ordinals'],day_clues=r.get('day_clues',[])))
     edge_days={first,last}
     for d in internal:
         edge_days.update((d-DAY,d+DAY))
     edges=sorted({(r['day'],r['source']) for r in records if date.fromisoformat(r['day']) in edge_days})
+    counts=Counter(r['day'] for r in records)
+    imported=set(profile.get('imported',()))
+    timeline=[dict(day=str(d),rows=counts[str(d)],stored=d in archived,
+                   imported=str(d) in imported,empty=d in empty) for d in sorted(source)]
     return dict(status=status,issues='、'.join(flags+hints),first=str(first),last=str(last),
-                anchors=edges,stays=stays,
+                anchors=edges,stays=stays,timeline=timeline,
                 source_days=len(source),covered_days=len(source&archived),held=profile['held'],
+                source_rows=len(records),source_ranges=day_ranges(source),entry_day_clues=sorted(day_clues),
                 start=str(start) if start else '',end=str(end) if end else '',
                 expected_days=len(expected) if expected is not None else None,
                 missing_source=day_ranges(absent),missing_archive=day_ranges(pending),empty=day_ranges(empty),
@@ -299,13 +334,15 @@ def export_details(folder, results):
         writer=csv.writer(f)
         writer.writerow(['病历号','结论','核查事项','首记录日','末记录日','来源天数','已入库天数',
                          '入科时间','出科时间','区间应有天数','明确区间缺来源','有来源未入库',
-                         '首末之间空缺','空白日档','转入记录日','查房日序推算起点','多次出科时间'])
+                         '首末之间空缺','空白日档','转入记录日','查房日序推算起点','多次出科时间',
+                         '原始行数','全部来源日期段','病程入科日期线索（待核）'])
         for pid,x in sorted(results.items(),key=lambda kv:kv[1]['last'],reverse=True):
             safe=("'"+pid if pid.lstrip().startswith(('=','+','-','@')) else pid)
             writer.writerow([safe,x['status'],x['issues'],x['first'],x['last'],x['source_days'],
                              x['covered_days'],x['start'],x['end'],x['expected_days'],x['missing_source'],
                              x['missing_archive'],x['gaps'],x['empty'],x['note_days'],x['ordinals'],
-                             '、'.join(x['exit_times']) if len(x['exit_times'])>1 else ''])
+                             '、'.join(x['exit_times']) if len(x['exit_times'])>1 else '',
+                             x['source_rows'],x['source_ranges'],'、'.join(x['entry_day_clues'])])
 
 
 def main():
@@ -313,16 +350,17 @@ def main():
     cli=argparse.ArgumentParser(description=__doc__)
     cutoff=service.cutoff(service.worker.policy.now().astimezone(service.worker.policy.TZ))
     cli.add_argument('--through',type=date.fromisoformat,default=cutoff)
+    cli.add_argument('--recent-days',type=int,help='按最近若干日筛选病历号，再核查该病历号全部历史日')
     cli.add_argument('--identified',action='store_true',help='本地明细附病历号及来源行号')
     cli.add_argument('--stay-map',type=Path,help='可选，来源系统导出的 ICU 入出科事件 CSV')
     args=cli.parse_args()
     if args.through>cutoff:
         cli.error('超过每日建档截止日期')
-    snapshot=collect(args.through)
+    snapshot=collect(args.through,args.recent_days)
     if args.stay_map:
         attach_stays(snapshot,args.stay_map)
     results=evaluate(snapshot)
-    report=dict(through=snapshot['through'],snapshot=snapshot['snapshot'],**summarize(results))
+    report=dict(through=snapshot['through'],snapshot=snapshot['snapshot'],recent_days=args.recent_days,**summarize(results))
     folder=Path('output/outputs')/datetime.now().strftime('icu_level2_%Y%m%d_%H%M%S_%f')
     folder.mkdir(parents=True)
     (folder/'summary.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),'utf8')

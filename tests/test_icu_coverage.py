@@ -27,6 +27,61 @@ entry=a+' 23:50:00'
 exit_time=b+' 00:10:00'
 
 
+def test_transfer_templates_preserve_only_explicit_event_times():
+    for text in ['转入ICU 日期时间：2026 年1月1日23:50，后续处理',
+                 '患者入科D1（2026-01-01 23:50转入ICU）。',
+                 '于2026年1月1日23时50分转入ICU抢救治疗，转入后继续观察。']:
+        x=audit.audit_patient(profile([row(a,text=text),row(b,end=exit_time)],a,b),cut)
+        assert x['start']==entry and x['status']=='区间日期齐全'
+        assert x['evidence'][0]['arrivals'][0][1]=='operation_record'
+    for text in ['拟于2026年1月1日23时50分转入ICU抢救治疗，转入后观察。',
+                 '既往患者入科D1（2026-01-01 23:50转入ICU）。',
+                 '病程记录2026-01-01 23:50转入记录', '拟于2026-01-01转入ICU。']:
+        x=row(a,text=text)
+        assert not x['arrivals'] and not x['day_clues']
+
+
+def test_history_clues_are_not_timestamps_or_extra_days():
+    rec=row(a,text='患者于2026-01-01转入我科。')
+    x=audit.audit_patient(profile([rec,rec,row(c,end=c+' 01:00:00')],c),cut)
+    assert x['source_rows']==3 and x['source_days']==2 and x['pending_count']==1
+    assert x['entry_day_clues']==[a] and not x['start'] and x['expected_days'] is None
+    assert x['missing_archive']==a and x['gaps']==b
+    assert [(d['day'],d['rows'],d['stored']) for d in x['timeline']]==[(a,2,False),(c,1,True)]
+
+
+def test_recent_cohort_filters_ids_not_prior_source_days(monkeypatch,tmp_path):
+    import parallel_archive_service as service
+    import pytest
+    class Fake:
+        def __init__(self):
+            self.queries=[]
+        def cursor(self,*args):return self
+        def __enter__(self):return self
+        def __exit__(self,*args):pass
+        def close(self):pass
+        def execute(self,sql,args=()):
+            self.queries.append((sql,args))
+        def fetchone(self):return {'ts':cut}
+        def __iter__(self):
+            if 'icu_daily_archive' in self.queries[-1][0]:
+                return iter([dict(patient_id='example',archive_date=a,size=1,generation_status='imported')])
+            return iter(dict(patient_id='example',date=d,patient_info='',info_id=i)
+                        for i,d in enumerate([a,str(cut)]))
+    conn=Fake()
+    monkeypatch.setattr(service.job,'configure',lambda:None)
+    monkeypatch.setattr(service.job.db,'connect_database',lambda:conn)
+    monkeypatch.setattr(service.worker,'OUT',tmp_path)
+    (tmp_path/'attempts.json').write_text('{}')
+    result=audit.evaluate(audit.collect(cut,2))['example']
+    assert result['timeline'][0]['imported'] and result['missing_archive']==str(cut)
+    for sql,args in conn.queries[-2:]:
+        assert 'patient_id IN (SELECT DISTINCT patient_id' in sql
+        assert args==(cut,cut-audit.DAY,cut)
+    with pytest.raises(ValueError):
+        audit.collect(cut,0)
+
+
 def test_midnight_and_correct_hospital_ward_parsing():
     r=row(a,entry,exit_time)
     assert r['numbers']==['example'] and r['wards']==['重症医学科']
