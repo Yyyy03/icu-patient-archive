@@ -86,7 +86,7 @@ def verify_native_rounds(packet, original, endpoint):
             expanded,selected=gate.source_citations.materialize(native,round_lookup,sources)
             valid=(value['base_url'].rstrip('/')==endpoint
                    and value['parameters']['model']==original['reviewer_model']
-                   and (original['reviewer_model'] not in gate.BOOTSTRAP_MODELS
+                   and ((original['reviewer_model'] not in gate.BOOTSTRAP_MODELS and not gate.official_backfill.get())
                         or value['response']['model']==original['reviewer_model'])
                    and request['candidate']==previous and request['sources']==expected
                    and choice['finish_reason']=='stop'
@@ -187,7 +187,9 @@ def publish(connection, packet, decision):
     daily=db.fetch_patient_daily_archives(connection,pid)
     raw=sync.fetch_patient_history_rows(connection,[pid])
     context=packet['publication_context']
-    if extra_backfill:
+    if gate.official_backfill.get() and not gate.official_allowed(context,reviewer,gate.backfill_cutoff.get()):
+        raise gate.ReviewRejected('官方补建范围不匹配')
+    if extra_backfill or gate.official_backfill.get():
         end=gate.backfill_cutoff.get()
         target=context['target_date']
         now=dt.datetime.now(dt.timezone(dt.timedelta(hours=8)))

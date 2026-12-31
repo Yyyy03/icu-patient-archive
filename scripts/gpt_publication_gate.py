@@ -17,6 +17,7 @@ import exact_source_citations as source_citations
 VERSION = 'chapter5-independent-gpt-v1'  # Legacy packet format retained.
 DEEPSEEK_VERSION = 'chapter5-independent-deepseek-v1'
 SEU_ENDPOINT = 'https://openapi.seu.edu.cn/v1'
+OFFICIAL_ENDPOINT = 'https://api.deepseek.com/v1'
 SEU_PRIMARY = 'DeepSeek-V4.1-Flash'
 SEU_OUTPUT_TOKENS = 32768
 DEEPSEEK_ENDPOINT_MODELS = {
@@ -29,6 +30,7 @@ BOOTSTRAP_MODELS = ('glm5.3-flash','qwen4-35b-a3b')
 repeat_review = ContextVar("repeat_review", default=False)
 bootstrap_model = ContextVar('bootstrap_model', default=None)
 backfill_cutoff = ContextVar('backfill_cutoff', default=None)
+official_backfill = ContextVar('official_backfill', default=None)
 BACKFILL_REVIEWER = 'qwen4-35b-a3b'
 
 
@@ -70,6 +72,28 @@ class ReviewPending(ReviewRejected):
     pass
 
 
+def official_allowed(context, model, end):
+    try:
+        return (model in DEEPSEEK_ENDPOINT_MODELS[OFFICIAL_ENDPOINT]
+                and isinstance(end,dt.date) and context.get('kind')=='daily'
+                and context.get('review_scope')==INCREMENTAL_SCOPE
+                and bool(context.get('generation_configuration_sha256') and context.get('source_contract'))
+                and dt.date.fromisoformat(context['target_date']) < end)
+    except (KeyError, ValueError, TypeError):
+        return False
+
+
+def outbound_hooks(base_url):
+    if base_url.rstrip('/') not in (OFFICIAL_ENDPOINT, 'https://api.deepseek.com'):
+        return {}
+    def check(request):
+        if (str(request.url) != base_url.rstrip('/')+'/chat/completions'
+                or re.search(r'(?i)(?<![a-z0-9])(?:ZY\d{6,}|1[3-9]\d{9}|\d{17}[\dx])(?![a-z0-9])',
+                             request.content.decode('utf8'))):
+            raise ReviewRejected('官方接口地址或去标识检查未通过')
+    return {'request':[check]}
+
+
 def review_config():
     keys = ('PATIENT_ARCHIVE_REVIEW_BASE_URL','PATIENT_ARCHIVE_REVIEW_API_KEY','PATIENT_ARCHIVE_REVIEW_MODEL')
     values = [os.environ.get(key,'').strip() for key in keys]
@@ -83,6 +107,15 @@ def review_config():
         if values[2] not in DEEPSEEK_ENDPOINT_MODELS.get(values[0].rstrip('/'),()):
             raise ReviewUnavailable('DeepSeek审核必须使用用户已授权的接口与对应明确模型')
         override = bootstrap_model.get()
+        official = official_backfill.get()
+        if official:
+            model,key=official
+            if (override or values[0].rstrip('/')!=SEU_ENDPOINT or not key
+                    or os.getenv('PATIENT_ARCHIVE_MULTI_BOOTSTRAP')!='1'
+                    or not isinstance(backfill_cutoff.get(),dt.date)
+                    or model not in DEEPSEEK_ENDPOINT_MODELS[OFFICIAL_ENDPOINT]):
+                raise ReviewUnavailable('官方补建配置不匹配')
+            return dict(base_url=OFFICIAL_ENDPOINT,api_key=key,model=model,backend='deepseek_api')
         if override:
             if (values[0].rstrip('/')!='https://openapi.seu.edu.cn/v1'
                 or override not in BOOTSTRAP_MODELS or os.getenv('PATIENT_ARCHIVE_MULTI_BOOTSTRAP')!='1'):
@@ -553,7 +586,7 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
         import httpx
         from openai import OpenAI
         timeout=httpx.Timeout(600 if (publication_context or {}).get('kind')=='daily' else 300,connect=20)
-        http=httpx.Client(trust_env=False,timeout=timeout)
+        http=httpx.Client(trust_env=False,timeout=timeout,event_hooks=outbound_hooks(cfg['base_url']))
         client=OpenAI(base_url=cfg['base_url'],api_key=cfg['api_key'],http_client=http,max_retries=0,timeout=timeout)
         if can_compact and publication_context.get('kind')=='daily':
             key=source_hash([patient_ref,candidate,evidence,publication_context,publication_requirements,

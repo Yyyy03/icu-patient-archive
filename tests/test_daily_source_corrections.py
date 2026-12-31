@@ -77,6 +77,18 @@ def test_missing_source_or_baseline_is_unresolved_and_never_queued(snapshots, mo
     assert corrections.has_unresolved(stats)
 
 
+def test_recent_selection_keeps_prior_day_corrections(snapshots,monkeypatch,tmp_path):
+    original,_,changed=snapshots
+    connection=MagicMock()
+    cursor=connection.cursor.return_value.__enter__.return_value
+    cursor.fetchall.return_value=[baseline_row(original),dict(baseline_row(original),patient_id='other')]
+    fetch=MagicMock(return_value=changed)
+    monkeypatch.setattr(corrections.sync,'fetch_patient_history_rows',fetch)
+    groups,stats=corrections.plan(connection,DAY,DAY+dt.timedelta(days=55),tmp_path,patient_scope={PID})
+    fetch.assert_called_once_with(connection,[PID])
+    assert groups=={PID:[DAY]} and stats['eligible_days']==1
+
+
 def test_legacy_baseline_requires_the_full_published_receipt_packet_hash(snapshots, tmp_path):
     original, _, _ = snapshots
     facts, _, identifiers = corrections.sync.build_preprocessed_daily_facts(PID, DAY, original)

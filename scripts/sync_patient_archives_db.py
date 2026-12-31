@@ -293,7 +293,7 @@ def daily_generation_configuration(config: ModelConfig, *, feedback_version="val
         "max_input_chars":config.max_input_chars,
         "day_request_group_chars":DAILY_GROUP_INPUT_CHARS,
         "summary_max_days_per_batch":config.summary_max_days_per_batch,
-        "reasoning_effort":config.reasoning_effort,
+        **thinking_options(config),
         "timeout_seconds":config.timeout_seconds,
         "request_attempts":config.max_retries,
         "retry_feedback_version":feedback_version,
@@ -1062,6 +1062,12 @@ def build_trend_only_messages(
     ]
 
 
+def thinking_options(config):
+    if getattr(config,'base_url','').rstrip('/')==publication_gate.OFFICIAL_ENDPOINT:
+        return {'extra_body':{'thinking':{'type':'disabled'}}}
+    return {'reasoning_effort':config.reasoning_effort}
+
+
 def create_model_client(config: ModelConfig) -> tuple[Any, Any]:
     """Create an OpenAI-compatible client with every environment proxy disabled."""
     try:
@@ -1069,8 +1075,10 @@ def create_model_client(config: ModelConfig) -> tuple[Any, Any]:
         from openai import OpenAI
     except ImportError as exc:
         raise SyncError("缺少 openai 或 httpx 依赖") from exc
+    hooks=publication_gate.outbound_hooks(config.base_url)
     http_client = httpx.Client(
         trust_env=False,
+        **({'event_hooks':hooks} if hooks else {}),
         timeout=httpx.Timeout(config.timeout_seconds),
     )
     client = OpenAI(
@@ -1215,7 +1223,7 @@ def call_json_model(
             request_kwargs = {
                 "model": config.model,
                 "messages": retry_messages,
-                "reasoning_effort": config.reasoning_effort,
+                **thinking_options(config),
                 "temperature": 0,
                 "max_tokens": max_tokens,
             }
@@ -1311,7 +1319,7 @@ def call_json_model(
             response = client.chat.completions.create(
                 model=config.model,
                 messages=tagged_messages,
-                reasoning_effort=config.reasoning_effort,
+                **thinking_options(config),
                 temperature=0,
                 max_tokens=max_tokens,
             )

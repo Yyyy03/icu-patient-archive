@@ -68,7 +68,7 @@ def legacy_signature(queue, row):
     return None
 
 
-def plan(connection, start, end, queue):
+def plan(connection, start, end, queue, *, patient_scope=None):
     """Return new work and aggregate evidence without changing source or archive.
 
     Restrict comparison to current-contract daily publications whose archive
@@ -99,6 +99,9 @@ def plan(connection, start, end, queue):
         """, (gate.DEEPSEEK_VERSION, sync.DAILY_SOURCE_CONTRACT, start, end))
         baselines = {}
         for row in cur.fetchall():
+            # Restrict the expensive full-history reads by chart, never by date.
+            if patient_scope is not None and row['patient_id'] not in patient_scope:
+                continue
             if row['baseline_content'] and row['baseline_content'] != row['content_sha256']:
                 continue
             baselines.setdefault(row['patient_id'], {}).setdefault(row['archive_date'], row)

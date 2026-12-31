@@ -32,13 +32,14 @@ def recent_cohort(groups, latest, end):
 def plan(end):
     c = job.db.connect_database()
     try:
-        current, history, groups, stats = job.planned_work(c, job.DAILY_START, end, True)
-        archived = job.archive_dates(c)
         with c.cursor() as cur:
             cur.execute("SELECT patient_id, MAX(DATE(date)) AS latest FROM patient_info "
-                        "WHERE date < %s GROUP BY patient_id", (end+dt.timedelta(days=1),))
+                        "WHERE date >= %s AND date < %s AND TRIM(patient_id)<>'' GROUP BY patient_id",
+                        (end-dt.timedelta(days=29),end+dt.timedelta(days=1)))
             latest = {row["patient_id"]:row["latest"] for row in cur.fetchall()}
             recent = {pid for pid,day in latest.items() if day >= end-dt.timedelta(days=6)}
+        _, _, groups, stats = job.planned_work(c, job.DAILY_START, end, True, patient_scope=set(latest))
+        archived = job.archive_dates(c)
         groups = recent_cohort(groups, latest, end)
         stats = dict(stats, cohort_patients=sum(d >= end-dt.timedelta(days=29) for d in latest.values()),
                      cohort_pending=len(groups), cohort_work_days=sum(map(len, groups.values())))
@@ -134,6 +135,36 @@ def generator_pool(cfg, primary):
     return pool
 
 
+def official_pool(generators):
+    """An opt-in Windows user secret enables a separate historical worker pool."""
+    secret=Path.home()/'.icu-word-sync'/'official-backfill.dpapi'
+    if len(generators)<2 or not secret.is_file():
+        return [],'disabled'
+    try:
+        import win32crypt
+        key=win32crypt.CryptUnprotectData(secret.read_bytes(),None,None,None,1)[1].decode('ascii').strip()
+        if not key:
+            raise ValueError()
+    except Exception:
+        return [],'secret_unavailable'
+    return [replace(generators[0],base_url=worker.p.gate.OFFICIAL_ENDPOINT,
+                    api_key=key,model='deepseek-flash',reasoning_effort='none')],'ready'
+
+
+def official_gap(queues,end,archived):
+    # A same-day update waiting for the school gateway cannot block older gaps.
+    options=[]
+    for lane in ('daily','history'):
+        queue=queues[lane]
+        for index in range(len(queue)-1,-1,-1):
+            row=queue[index]
+            pid,day=row[-2:]
+            if pid in archived and day<end and day not in archived[pid]:
+                options.append((row,lane,index))
+                break
+    return min(options)[1:] if options else (None,None)
+
+
 def route(pool, turn, end, day, is_update, cooldown, now, previous_failure=None):
     """The lane describes patient recency. Only an older absent day is backfill."""
     primary=pool[0]
@@ -178,7 +209,7 @@ def process(pid,ref,day,model,cfg,generator,ledger):
     context=item[2]['publication_context']
     # Keep the reviewer for a clinical revision. A failed transport may
     # switch providers, but cannot reuse a different provider's edits.
-    if (cfg.get('backfill_cutoff') and last and last.get('error_type')=='ReviewRejected'
+    if (not cfg.get('official_reviewer') and cfg.get('backfill_cutoff') and last and last.get('error_type')=='ReviewRejected'
             and last.get('reviewer_model') in (cfg['model'],worker.p.gate.BACKFILL_REVIEWER)):
         model=last['reviewer_model']
     if context['kind']!='bootstrap' and not worker.p.gate.permitted_backfill_review(
@@ -344,7 +375,9 @@ def serve():
     generator=job.sync.load_model_config()
     cfg['reusable_generation_hashes']=job.sync.reusable_generation_hashes(generator)
     generators=generator_pool(cfg,generator)
-    hashes={g.model:job.sync.reusable_generation_hashes(g) for g in generators}
+    official,official_state=official_pool(generators)
+    direct_generators={g.model:g for g in official}
+    hashes={g.model:job.sync.reusable_generation_hashes(g) for g in generators+official}
     history_cfg=dict(cfg,generator_hashes=hashes,reusable_generation_hashes=frozenset().union(*hashes.values()))
     turn=0
     c=job.db.connect_database()
@@ -364,6 +397,7 @@ def serve():
     limit=min(3,initial_limit(ledger,worker.policy.now(),primary_ceiling))
     auxiliary=next((g for g in generators if g.model=='glm5.3-flash'),None)
     extra=set()
+    direct=set()
     last_change=time.monotonic()-120
     slots=[('daily' if i%2==0 else 'history',cfg['model']) for i in range(ceiling)]
     assigned={}
@@ -374,13 +408,15 @@ def serve():
         slots += [('first',cfg['model']),('first',worker.p.gate.BACKFILL_REVIEWER)]
     else:
         slots += [('first',cfg['model'])]*2
+    direct_slots=[('official',g.model) for g in official for _ in range(2)]
+    slots=direct_slots+slots
     review_models=sorted({model for _,model in slots})
     next_plan=0
     end=None
     signal=None
     fatal=False
     started=worker.policy.now().isoformat()
-    queues={lane:[] for lane,_ in slots}
+    queues={lane:[] for lane,_ in slots if lane!='official'}
     stats={}
     planning=None
     since_scan=set()
@@ -456,16 +492,25 @@ def serve():
                 lane_counts=counts.setdefault(lane,{})
                 status=event['status']
                 lane_counts[status]=lane_counts.get(status,0)+1
-                fatal |= bool(event.get('fatal_configuration'))
-                pause=auxiliary_pause(event,ref in extra)
+                was_direct=ref in direct
+                direct.discard(ref)
+                fatal |= bool(event.get('fatal_configuration')) and not was_direct
+                pause=0 if was_direct else auxiliary_pause(event,ref in extra)
                 if auxiliary and pause:
                     cooldown[auxiliary.model]=max(cooldown.get(auxiliary.model,0),time.monotonic()+pause)
                 if ref in extra:
                     extra.remove(ref)
-                elif lane != 'first':
+                elif not was_direct and lane != 'first':
                     error=pressure_signal(event)
                     limit,last_change=adjust_limit(limit,primary_ceiling,error,status,time.monotonic(),last_change)
                 failed_model=event.get('reviewer_model') or event.get('generator_model') or slot[1]
+                if was_direct:
+                    failed_model=slot[1]
+                    if event.get('fatal_configuration') or event.get('http_status') in (401,402,403):
+                        cooldown[failed_model]=time.monotonic()+3600
+                    elif (pressure_signal(event) in ('APITimeoutError','APIConnectionError','InternalServerError')
+                          or event.get('http_status') in (500,503,504)):
+                        cooldown[failed_model]=time.monotonic()+90
                 if event.get('error_type')=='RateLimitError' or event.get('retry_after_s') or event.get('http_status') in (429,502,503,504):
                     until=time.monotonic()+max(60,event.get('retry_after_s',0))
                     cooldown[failed_model]=max(cooldown.get(failed_model,0),until)
@@ -502,11 +547,13 @@ def serve():
                 continue
             for slot in dispatch_order(slots,queues):
                 preferred,model=slot
-                lane=choose_lane(preferred,queues)
-                regular=len(active)-len(extra)
-                use_extra=regular>=limit
-                index=-1
-                if fatal or len(active)>=ceiling or not lane:
+                is_direct=preferred=='official'
+                if is_direct and end is None:
+                    continue
+                lane,index=official_gap(queues,end,archived) if is_direct else (choose_lane(preferred,queues),-1)
+                regular=len(active)-len(extra)-len(direct)
+                use_extra=not is_direct and regular>=limit
+                if fatal or (not is_direct and len(active)-len(direct)>=ceiling) or not lane:
                     continue
                 if use_extra:
                     if not auxiliary or lane=='first' or len(extra)>=1:
@@ -514,11 +561,13 @@ def serve():
                     index=parallel_gap_index(queues[lane],end,archived)
                     if index is None:
                         continue
-                elif not can_start(lane,queues,regular,limit):
+                elif not is_direct and not can_start(lane,queues,regular,limit):
                     continue
                 ref,pid,day=queues[lane][index][-3:]
                 older=day<end and day not in archived.get(pid,())
-                if use_extra:
+                if is_direct:
+                    selected,reviewer=direct_generators[model],model
+                elif use_extra:
                     selected,reviewer=auxiliary,worker.p.gate.BACKFILL_REVIEWER
                     if cooldown.get(selected.model,0)>time.monotonic() or failed_generators.get((ref,day))==selected.model:
                         continue
@@ -545,11 +594,15 @@ def serve():
                 if older and lane!='first' and len(generators)>1:
                     task_cfg=dict(history_cfg,backfill_cutoff=end,
                                   cooling_models=tuple(k for k,v in cooldown.items() if v>time.monotonic()))
-                    if use_extra:
+                    if is_direct:
+                        task_cfg.update(model=reviewer,base_url=selected.base_url,
+                                        api_key=selected.api_key,official_reviewer=True)
+                        direct.add(ref)
+                    elif use_extra:
                         extra.add(ref)
                     else:
                         turn+=1
-                next_dispatch[selected.model]=next_dispatch[reviewer]=time.monotonic()+5
+                next_dispatch[selected.model]=next_dispatch[reviewer]=time.monotonic()+(1 if is_direct else 5)
                 routes[ref]=(selected.model,reviewer)
                 if rotation.get(ref)!=-1:
                     rotation[ref]=-1
@@ -561,6 +614,8 @@ def serve():
                 rotation_dirty=False
             worker.write(out/'latest.json',dict(started=started,heartbeat=str(now),through=str(end),planning=planning is not None,paused=len(paused),
                 review_models=review_models,backfill_generators=list(hashes),daily_model=generator.model,
+                official_state=official_state,official_active=len(direct),official_limit=len(direct_slots),
+                official_cooldown_s={m:max(0,int(cooldown.get(m,0)-time.monotonic())) for m in direct_generators},
                 planned_routes=[dict(generator=g,reviewer=r) for g,r in routes.values()],
                 output_tokens=dict(daily=generator.daily_max_tokens,
                     chapter=generator.summary_max_tokens,review=worker.p.gate.review_request_parameters(cfg)['max_tokens']),

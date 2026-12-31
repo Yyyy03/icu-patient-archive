@@ -75,8 +75,8 @@ def mixed_wave(current, history, held, rotation, slots=8, staged=(), archived=No
     return {pid: sorted(set(current.get(pid, ())) | set(history.get(pid, ()))) for pid in chosen}
 
 
-def planned_work(connection, start, through, mixed):
-    current, stats = pending_with_corrections(connection, start, through)
+def planned_work(connection, start, through, mixed, *, patient_scope=None):
+    current, stats = pending_with_corrections(connection, start, through, patient_scope=patient_scope)
     history = history_gaps(connection, through) if mixed else {}
     all_days = {pid: list(days) for pid, days in current.items()}
     corrections.merge(all_days, history)
@@ -158,9 +158,10 @@ def pending(connection, start, end):
     return groups
 
 
-def pending_with_corrections(connection, start, end):
+def pending_with_corrections(connection, start, end, *, patient_scope=None):
     groups = pending(connection, start, end)
-    changed, stats = corrections.plan(connection, start, end, ROOT / 'output/gpt_review_queue')
+    changed, stats = corrections.plan(connection, start, end, ROOT / 'output/gpt_review_queue',
+                                      patient_scope=patient_scope)
     corrections.merge(changed, groups)
     return changed, stats
 

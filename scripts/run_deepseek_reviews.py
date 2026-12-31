@@ -199,6 +199,13 @@ def review_slot(item, ids, cfg, model):
     if (model != cfg['model'] and context['kind'] != 'bootstrap'
             and not p.gate.permitted_backfill_review(context,model,end)):
         raise ValueError('Additional reviewer outside authorised scope')
+    official=None
+    if cfg.get('official_reviewer'):
+        if (model!=cfg['model'] or cfg['base_url']!=p.gate.OFFICIAL_ENDPOINT
+                or not p.gate.official_allowed(context,model,end)):
+            raise ValueError('Official review outside backfill scope')
+        official=(model,cfg['api_key'])
+    direct = p.gate.official_backfill.set(official)
     scope = p.gate.backfill_cutoff.set(end)
     token = p.gate.bootstrap_model.set(model if model != cfg['model'] else None)
     try:
@@ -208,6 +215,7 @@ def review_slot(item, ids, cfg, model):
     finally:
         p.gate.bootstrap_model.reset(token)
         p.gate.backfill_cutoff.reset(scope)
+        p.gate.official_backfill.reset(direct)
 
 
 def review_one(item, ids, cfg):
