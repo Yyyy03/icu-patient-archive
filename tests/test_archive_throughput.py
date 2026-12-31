@@ -13,6 +13,21 @@ sync=service.job.sync
 day=dt.date(2026,1,1)
 
 
+def test_chapter_protocol_feedback_does_not_repair_or_approve():
+    gate=service.worker.p.gate
+    draft={'chapter5':{'post_transfer_condition':'当日记录'}}
+    flat=dict(candidate=draft['chapter5'],verdict='approved',issues=[])
+    message=gate.protocol_hint(flat,draft)
+    assert 'coverage' in message and 'chapter5' in message
+    with pytest.raises(gate.ReviewRejected):
+        gate.check_response(flat,draft,[])
+    extra=dict(flat,candidate=draft,daily={},coverage={})
+    assert '额外顶层键' in gate.protocol_hint(extra,draft)
+    wrong=dict(flat,candidate={'chapter5':{'other':'内容'}})
+    assert 'post_transfer_condition' in gate.protocol_hint(wrong,draft)
+    assert 'chapter5' not in gate.protocol_hint(flat,dict(draft,daily={}))
+
+
 @pytest.mark.parametrize('label',['2025/12/31','2025年12月31日','2025.12.31','2025-12-31'])
 def test_unambiguous_calendar_date_roundtrip(label):
     value={'progress_record':'2025-12-31 23:50 操作'}

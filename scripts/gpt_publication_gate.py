@@ -362,12 +362,21 @@ def review_char_limit():
     return int(os.environ.get('PATIENT_ARCHIVE_REVIEW_MAX_INPUT_CHARS','220000'))
 
 
-def protocol_hint(result):
+def protocol_hint(result, candidate=None):
     expected = ('verdict','issues','candidate','coverage')
     missing = [key for key in expected if not isinstance(result,dict) or key not in result]
+    hints = []
     if missing:
-        return '缺少顶层字段 '+','.join(missing)+'。任何结论都必须返回完整候选正文及全部字段的逐项来源引用。'
-    return ''
+        hints.append('缺少顶层字段 '+','.join(missing)+'。任何结论都必须返回完整候选正文及全部字段的逐项来源引用。')
+    if candidate and set(candidate)=={'chapter5'} and isinstance(result,dict):
+        proposed=result.get('candidate')
+        if set(result)-set(expected):
+            hints.append('移除额外顶层键，日档只作为输入。')
+        if not isinstance(proposed,dict) or set(proposed)!={'chapter5'}:
+            hints.append('candidate 内仅有 chapter5 对象，禁止把正文子字段直接放到 candidate 下。')
+        elif not isinstance(proposed['chapter5'],dict) or set(proposed['chapter5'])!=set(candidate['chapter5']):
+            hints.append('candidate.chapter5 内仅允许并必须返回这些字段：'+','.join(candidate['chapter5'])+'。')
+    return ''.join(hints)
 
 
 # Reserve capacity for short requests at the routine six-slot dispatch limit.
@@ -630,6 +639,9 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
             daily=focused
             if daily:
                 rubric=rubric.replace('纠正病句、截断、重复和不相关内容','纠正影响临床含义的病句、截断或错误归属')
+                if set(candidate)=={'chapter5'}:
+                    rubric=rubric.replace('及存在时daily.字段名','')
+                    rubric+='\n本轮日档只作输入。candidate 只含 chapter5 这一层对象。正文路径示例为 candidate.chapter5.post_transfer_condition，引用路径为 coverage["chapter5.post_transfer_condition"]。逐项返回其余字段和引用，不能漏掉 chapter5 层，也不要另加 daily 或趋势键。'
                 rubric+='\n'+DAILY_REVIEW_POLICY+'\n'+length_guidance(candidate,publication_requirements)
             elif (publication_context or {}).get('source_contract'):
                 rubric+='\n核对新增断言的项目、值、标本、单位、时间及执行状态并检查关键遗漏。prepared_day_facts及new_daily不独立证明新增事实。'
@@ -709,7 +721,7 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
                 if protocol_retries:
                     protocol_retries-=1
                     remaining+=1
-                protocol_feedback=[protocol_hint(raw_result)+str(exc)+('：按response_contract返回全部字段，coverage每条只含给定citation_id，不要自行抄写或改写引文。' if use_citation_ids else '：严格按照response_contract完整返回全部字段，不得增加字段。quote必须逐字复制sources中连续原文，不得使用省略号、转述或拼接。')]
+                protocol_feedback=[protocol_hint(raw_result,candidate if daily else None)+str(exc)+('：按response_contract返回全部字段，coverage每条只含给定citation_id，不要自行抄写或改写引文。' if use_citation_ids else '：严格按照response_contract完整返回全部字段，不得增加字段。quote必须逐字复制sources中连续原文，不得使用省略号、转述或拼接。')]
                 continue
             protocol_feedback=[]
             if daily and result['verdict']=='revise':
