@@ -385,6 +385,13 @@ def initial_limit(ledger, now, ceiling):
     return min(ceiling,6 if errors>=4 and errors*2>=len(sample) else 8)
 
 
+def should_plan(now, end, proposed, stamp, signal, next_plan, *, fatal, planning, draining):
+    if draining or fatal or planning is not None:
+        return False
+    return (time.monotonic()>=next_plan or stamp!=signal
+            or (end is not None and end!=cutoff(now) and proposed!=cutoff(now)))
+
+
 def serve():
     cfg=worker.p.gate.review_config()
     if cfg.get('backend')!='deepseek_api':
@@ -436,6 +443,7 @@ def serve():
     queues={lane:[] for lane,_ in slots if lane!='official'}
     stats={}
     planning=None
+    proposed=None
     since_scan=set()
     cooldown={}
     next_dispatch={}
@@ -485,8 +493,8 @@ def serve():
                     next_plan=time.monotonic()+600
                     worker.write(rotation_path,rotation)
                 planning=None
-            if not fatal and planning is None and (time.monotonic()>=next_plan or stamp!=signal
-                    or (end is not None and end!=cutoff(now) and proposed!=cutoff(now))):
+            if should_plan(now,end,proposed,stamp,signal,next_plan,fatal=fatal,planning=planning,
+                           draining=(out/'drain.flag').exists()):
                 proposed=cutoff(now)
                 signal=stamp
                 since_scan=set(active)
@@ -556,11 +564,12 @@ def serve():
             if fatal and not active:
                 raise RuntimeError('Review configuration failed')
             if (out/'drain.flag').exists():
-                if not active:
+                # Keep the heartbeat alive until the read-only scan has exited.
+                if not active and planning is None:
                     worker.write(rotation_path,rotation)
                     return
                 worker.write(out/'latest.json',dict(started=started,heartbeat=str(now),through=str(end),
-                    draining=True,active={name:sum(v[0]==name for v in assigned.values()) for name in queues},
+                    draining=True,planning=planning is not None,active={name:sum(v[0]==name for v in assigned.values()) for name in queues},
                     queued={k:len(v) for k,v in queues.items()},counts=counts))
                 time.sleep(1)
                 continue

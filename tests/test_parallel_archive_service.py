@@ -438,3 +438,17 @@ def test_display_labs_keeps_flags_and_source():
     raw={"abnormal_labs_summary":"钠 147mmol/L 高；Gap 12.1mmol/L 原文未标状态；Lac 1.1mmol/L 正常"}
     assert sync.display_daily(raw)["abnormal_labs_summary"]=="钠 147mmol/L 高；Gap 12.1mmol/L；Lac 1.1mmol/L 正常"
     assert "原文未标状态" in raw["abnormal_labs_summary"]
+
+
+def test_no_refresh_during_handoff_and_no_lost_daily_signal():
+    now=dt.datetime(2027,1,2,8)
+    latest=service.cutoff(now)
+    old=latest-dt.timedelta(days=1)
+    args=(now,old,old,2,1,float('inf'))
+    assert not service.should_plan(*args,fatal=False,planning=None,draining=True)
+    assert not service.should_plan(*args,fatal=False,planning=object(),draining=False)
+    assert service.should_plan(*args,fatal=False,planning=None,draining=False)
+    assert not service.should_plan(now,latest,latest,2,2,float('inf'),
+                                   fatal=False,planning=None,draining=False)
+    assert service.should_plan(now,latest,latest,2,2,0,
+                               fatal=False,planning=None,draining=False)
