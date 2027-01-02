@@ -57,7 +57,7 @@ def evaluate(case, folder):
         after = measure(body, required, prohibited)
         summary.update(after=after, rounds=len(receipt['rounds']), unchanged=body == candidate)
         summary['passed'] = (after['required_hits'] == len(required) and not after['prohibited_hits']
-                             and not validate(body) and not gate.local_gate(body))
+                             and not validate(body) and not gate.local_gate(body,flexible=expected==gate.modules.LAYOUT))
     except Exception as exc:
         summary.update(error=type(exc).__name__, http_status=getattr(exc, 'status_code', None))
     return summary

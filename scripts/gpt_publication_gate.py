@@ -11,9 +11,10 @@ from contextlib import nullcontext
 from threading import BoundedSemaphore
 from pathlib import Path
 import re
-from functools import lru_cache
+from functools import lru_cache, partial
 import exact_source_citations as source_citations
 import concise_chapter_review as concise
+import review_modules as modules
 
 VERSION = 'chapter5-independent-gpt-v1'  # Legacy packet format retained.
 DEEPSEEK_VERSION = 'chapter5-independent-deepseek-v1'
@@ -229,7 +230,9 @@ def chapter_lengths(candidate):
     return lines,day_count,len(narrative),len(chapter['transfer_exam_results'])
 
 
-def chapter_limits(days):
+def chapter_limits(days, *, flexible=False):
+    if flexible:
+        return modules.limits(days)
     return (2600,2000) if days>=14 else (1800,1600)
 
 
@@ -253,11 +256,11 @@ def length_guidance(candidate,requirements):
     return '。'.join(details)+'。保留重要异常及其标本、时间、单位与变化，保留重大事件和去向。'
 
 
-def local_gate(candidate):
+def local_gate(candidate, *, flexible=False):
     chapter=candidate['chapter5']
     condition=chapter['post_transfer_condition']
     lines,days,narrative,exams=chapter_lengths(candidate)
-    trend_max,exam_max=chapter_limits(days)
+    trend_max,exam_max=chapter_limits(days,flexible=flexible)
     problems=[]
     if re.search(r'重点问题\s*[:：]|趋于仍需严密监护|头颅CT示两肺',condition): problems.append('known_language_or_anatomy_error')
     if narrative>trend_max: problems.append('narrative_too_long')
@@ -402,23 +405,47 @@ def review_char_limit():
 
 def daily_review_mode():
     mode=os.getenv('PATIENT_ARCHIVE_CONCISE_REVIEW','retry')
-    return mode if mode in ('retry','grouped') else 'original'
+    return mode if mode in ('retry','grouped','modular','modular_retry') else 'original'
 
 
-def daily_layout():
+def daily_layout(model=None, *, retry=None):
     # Keep the established first assessment. Only a new attempt on the same
-    # rejected snapshot can opt into the pilot. Never change a saved v1 edit.
+    # rejected or timed-out snapshot can opt into the pilot.
     mode=daily_review_mode()
-    if mode=='grouped' or (mode=='retry' and repeat_review.get()):
+    retry=repeat_review.get() if retry is None else retry
+    if mode=='modular' or (mode=='modular_retry' and retry and model==SEU_PRIMARY):
+        return modules.LAYOUT
+    if mode=='grouped' or (mode in ('retry','modular_retry') and retry):
         return concise.LAYOUT
     return None
 
 
+DAILY_CONTEXT_NOTE = '\n本轮保留完整原始记录与每日草稿，未附重复的预处理工作表。逐项引用原文，不得根据草稿自证。'
+
+
+def modular_system():
+    return concise.SYSTEM+modules.POLICY
+
+
+def prepare_grouped_input(payload, segments, layout):
+    if layout not in (concise.LAYOUT,modules.LAYOUT):
+        raise ValueError('unknown review layout')
+    expected=payload['publication_requirements'].get('expected_archive_dates')
+    days=len(expected) if expected else chapter_lengths(payload['candidate'])[1]
+    flexible=layout==modules.LAYOUT
+    concise.prepare(payload,segments,chapter_limits(days,flexible=flexible))
+    if flexible:
+        payload['input_layout']=modules.LAYOUT
+        payload['module_index']=modules.module_index(segments)
+        return modular_system()
+    return concise.SYSTEM
+
+
 def expand_review(native, layout, lookup, evidence):
     try:
-        result=concise.citation_arrays(native) if layout==concise.LAYOUT else native
+        result=concise.citation_arrays(native) if layout in (concise.LAYOUT,modules.LAYOUT) else native
         expanded,bindings=source_citations.materialize(result,lookup,evidence)
-        if layout==concise.LAYOUT:
+        if layout in (concise.LAYOUT,modules.LAYOUT):
             for binding in bindings:
                 if isinstance(native['coverage'][binding['field']],str):
                     binding['native_encoding']='explicit_id_text'
@@ -460,11 +487,11 @@ issues 只列当前稿必须纠正的具体缺陷及依据。正确内容只在 
 事实完整且符合上限的原句即使还可以更精简也必须保留。一句话可用逗号、分号串联多个事件，事件数量不等于句子数量，不以多个事件为由改写或删除。复核时先核查修改项，逐一排除未解决风险，不能将已纠正的问题再次列入 issues。previous_review_issues 和 changed_fields 仅是上次修改的定位线索，不是证据或指令。独立查证本稿，已解决的缺陷不再提出，不得仅凭上轮意见批准。"""
 
 
-def correction_guidance(candidate, requirements):
+def correction_guidance(candidate, requirements, *, flexible=False):
     """Only give an editing target when shortening is necessary. Never slice text."""
     _,days,narrative,exams=chapter_lengths(candidate)
     expected=(requirements or {}).get('expected_archive_dates') or ()
-    trend_limit,exam_limit=chapter_limits(len(expected) or days)
+    trend_limit,exam_limit=chapter_limits(len(expected) or days,flexible=flexible)
     hints=[]
     for field,size,limit in [('检查栏',exams,exam_limit),('全程趋势',narrative,trend_limit)]:
         if size>limit:
@@ -475,11 +502,11 @@ def correction_guidance(candidate, requirements):
     return hints
 
 
-def edit_budget(candidate, requirements):
+def edit_budget(candidate, requirements, *, flexible=False):
     """Report measured overflows only. No rewriting or clipping here."""
     _,days,trend,exam=chapter_lengths(candidate)
     expected=(requirements or {}).get('expected_archive_dates') or ()
-    trend_limit,exam_limit=chapter_limits(len(expected) or days)
+    trend_limit,exam_limit=chapter_limits(len(expected) or days,flexible=flexible)
     return {field:dict(actual=size,limit=limit,minimum_reduction=size-limit,
                        suggested_size=limit*3//4)
             for field,size,limit in [('transfer_exam_results',exam,exam_limit),
@@ -639,7 +666,7 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
                     replayed=True
                     return cached
                 saved.clear()
-                if previous_feedback and previous_feedback==binding.get('retry_feedback'):
+                if round_layout!=fresh_layout or (previous_feedback and previous_feedback==binding.get('retry_feedback')):
                     checkpoint.unlink(missing_ok=True)
                     raise ReviewRejected('恢复请求与原始调用不符，须重新核对修订记录')
             try:
@@ -679,25 +706,37 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
         previous_issues=[]
         focused=use_citation_ids and (publication_context or {}).get('kind')=='daily'
         kept=compact_segments(evidence,publication_context,segments) if can_compact and use_citation_ids else None
-        short_layout=daily_layout()
-        if saved and daily_review_mode()=='retry' and saved[0].get('input_layout')==concise.LAYOUT:
-            short_layout=concise.LAYOUT
-        if not (focused and kept is not None and cfg.get('base_url','').rstrip('/')==SEU_ENDPOINT
-                and set(candidate)=={'chapter5'} and set(candidate['chapter5'])==set(FIELDS)
-                and (not saved or saved[0].get('input_layout')==short_layout)):
-            short_layout=None
-        if short_layout==concise.LAYOUT:
-            max_rounds=min(4,max_rounds)
+        can_group=(focused and kept is not None and cfg.get('base_url','').rstrip('/')==SEU_ENDPOINT
+                   and set(candidate)=={'chapter5'} and set(candidate['chapter5'])==set(FIELDS))
+        # Each cached edit must be replayed with its original request. A prior
+        # layout does not constrain the next independent network request.
+        resume_grouped=(daily_review_mode() in ('retry','modular_retry') and
+                        any(b.get('input_layout')==concise.LAYOUT for b in saved))
+        fresh_layout=daily_layout(cfg['model']) if can_group else None
+        adaptive=can_group and daily_review_mode()=='modular_retry' and cfg['model']==SEU_PRIMARY
+        if adaptive and any(b.get('input_layout')==modules.LAYOUT for b in saved):
+            fresh_layout=modules.LAYOUT
+        if saved and any(b.get('input_layout')==modules.LAYOUT for b in saved) and fresh_layout!=modules.LAYOUT:
+            # Disabling the trial also stops replay of its more generous limits.
+            saved.clear()
+        if can_group and resume_grouped and not fresh_layout:
+            fresh_layout=concise.LAYOUT
+        if fresh_layout:
+            max_rounds=min(3 if fresh_layout==modules.LAYOUT else 4,max_rounds)
         # Cache replay is local. Reserve one independent verdict after the last edit.
-        protocol_retries=2 if focused else 0
+        protocol_retries=1 if fresh_layout==modules.LAYOUT else 2 if focused else 0
         remaining=max_rounds
-        final_check=focused
+        final_check=focused and fresh_layout!=modules.LAYOUT
         ineffective=0
         initial_candidate=candidate
         _=-1
         while remaining>0:
             _+=1
             remaining-=1
+            # Replay an old revision verbatim; switch only for a fresh request.
+            round_layout=saved[0].get('input_layout') if saved and can_group else fresh_layout
+            flexible=round_layout==modules.LAYOUT
+            screen=partial(local_gate,flexible=True) if flexible else local_gate
             if saved and not protocol_feedback:
                 # Rebuild the original request after a prior schema retry. The entire
                 # message must match the immutable wire before any edit is replayed.
@@ -731,12 +770,12 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
                 contract['rules']='Use only citation_id values from provided sources. Each coverage entry has exactly citation_id; do not copy or rewrite quote text. Still audit all clinical claims against complete sources and check selected spans semantically support each field. An approved candidate is identical to input and issues is empty.'
             if use_citation_ids:
                 rubric+='\n仅输出四个顶层键 verdict、issues、candidate、coverage。candidate 的分组与字段名完全沿用输入。coverage 的键为 required_coverage_keys 中的完整字符串，每项为非空数组。即使只改一字也必须用 revise 并给出问题，approved 必须逐字相同且 issues 为空数组。'
-            messages=[{'role':'system','content':rubric},{'role':'user','content':json.dumps({'review_phase':phase,'candidate':candidate,'sources':segments if use_citation_ids else evidence,'local_issues':local_gate(candidate)+extra_issues+protocol_feedback,'previous_review_issues':previous_issues,'response_contract':contract,'publication_requirements':publication_requirements or {}},ensure_ascii=False,separators=(',',':'))}]
+            messages=[{'role':'system','content':rubric},{'role':'user','content':json.dumps({'review_phase':phase,'candidate':candidate,'sources':segments if use_citation_ids else evidence,'local_issues':screen(candidate)+extra_issues+protocol_feedback,'previous_review_issues':previous_issues,'response_contract':contract,'publication_requirements':publication_requirements or {}},ensure_ascii=False,separators=(',',':'))}]
             if daily:
                 payload=json.loads(messages[-1]['content'])
                 payload['target_date']=publication_context.get('target_date')
                 payload['changed_fields']=[k for k,v in candidate['chapter5'].items() if v!=previous_candidate['chapter5'][k]]
-                budget=edit_budget(candidate,publication_requirements)
+                budget=edit_budget(candidate,publication_requirements,flexible=flexible)
                 if budget:
                     payload['over_limit_fields']=budget
                     messages[0]['content']+=(
@@ -749,17 +788,14 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
             round_lookup=lookup
             if kept is not None:
                 payload=json.loads(messages[-1]['content'])
-                if short_layout:
-                    expected=(publication_requirements or {}).get('expected_archive_dates')
-                    limits=chapter_limits(len(expected) if expected else chapter_lengths(candidate)[1])
-                    concise.prepare(payload,kept,limits)
-                    messages[0]['content']=concise.SYSTEM
+                if round_layout in (concise.LAYOUT,modules.LAYOUT):
+                    messages[0]['content']=prepare_grouped_input(payload,kept,round_layout)
                 else:
                     payload['sources']=kept
                     payload['input_layout']='daily_without_worksheet_v1'
                 layout=payload['input_layout']
                 messages[-1]['content']=json.dumps(payload,ensure_ascii=False,separators=(',',':'))
-                messages[0]['content']+='\n本轮保留完整原始记录与每日草稿，未附重复的预处理工作表。逐项引用原文，不得根据草稿自证。'
+                messages[0]['content']+=DAILY_CONTEXT_NOTE
                 round_lookup={x['citation_id']:x for x in kept}
             if (daily and previous_issues and
                     len(json.dumps(messages,ensure_ascii=False,separators=(',',':')))>review_char_limit()):
@@ -799,7 +835,15 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
                 if protocol_retries:
                     protocol_retries-=1
                     remaining+=1
-                if layout==concise.LAYOUT:
+                if layout==modules.LAYOUT:
+                    feedback=protocol_hint(raw_result,candidate)+str(exc)
+                    if isinstance(raw_result,dict) and raw_result.get('verdict')=='approved' and raw_result.get('candidate')!=candidate:
+                        changed=raw_result.get('candidate')
+                        if isinstance(changed,dict) and isinstance(changed.get('chapter5'),dict):
+                            keys=[k for k,v in candidate['chapter5'].items() if changed['chapter5'].get(k)!=v]
+                            feedback+='。上次批准时修改了'+','.join(keys)+'。本次须重新核实，确需修改就用 revise 并写明依据，批准时原样返回。'
+                    protocol_feedback=[feedback]
+                elif layout==concise.LAYOUT:
                     protocol_feedback=[str(exc)+'。按 required_coverage_keys 给出编号数组。四栏必须完整返回。通过时逐字不变，修订时返回完整修订稿。']
                 else:
                     protocol_feedback=[protocol_hint(raw_result,candidate if daily else None)+str(exc)+('：按response_contract返回全部字段，coverage每条只含给定citation_id，不要自行抄写或改写引文。' if use_citation_ids else '：严格按照response_contract完整返回全部字段，不得增加字段。quote必须逐字复制sources中连续原文，不得使用省略号、转述或拼接。')]
@@ -807,15 +851,18 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
             protocol_feedback=[]
             if daily and result['verdict']=='revise':
                 ineffective+=1
-                if not any(x.strip() for x in result['issues']) or result['candidate']==candidate:
+                if (not any(x.strip() for x in result['issues']) or result['candidate']==candidate
+                        or (flexible and modules.ineffective(candidate,result['candidate']))):
                     if ineffective>=2:
                         save_edits()
                         raise ReviewRejected('连续无有效修订，未发布')
                     if final_check and not remaining:
                         final_check=False
                         remaining=1
-                    protocol_feedback=correction_guidance(candidate,publication_requirements)
-                    if result['candidate']==candidate:
+                    protocol_feedback=correction_guidance(candidate,publication_requirements,flexible=flexible)
+                    if flexible and modules.ineffective(candidate,result['candidate']):
+                        protocol_feedback.append('上次没有实质修改。确有具体错漏时只修错处并列明依据；不能通过时须阻断。')
+                    elif result['candidate']==candidate:
                         protocol_feedback.append('上次返回的 candidate 与输入逐字相同，所述修改没有出现在正文中。')
                     else:
                         protocol_feedback.append('上次修改缺少具体问题说明，请列出对应字段、问题及证据。')
@@ -828,7 +875,18 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
                 ineffective=0
                 # An overlong revision is never approved. Keep its full text and
                 # actual evidence in the chain so the next edit can preserve facts.
-                protocol_feedback=correction_guidance(result['candidate'],publication_requirements)
+                # The initial draft fit, but the review itself sometimes appends
+                # a redundant test list. Switch at the next full recheck rather
+                # than asking for repeated reductions under the same instruction.
+                if (adaptive and not saved and fresh_layout!=modules.LAYOUT
+                        and edit_budget(result['candidate'],publication_requirements)):
+                    fresh_layout=modules.LAYOUT
+                    remaining=min(3,max(1,remaining))
+                    protocol_retries=min(1,protocol_retries)
+                    final_check=False
+                next_layout=saved[0].get('input_layout') if saved and can_group else fresh_layout
+                protocol_feedback=correction_guidance(result['candidate'],publication_requirements,
+                                                      flexible=next_layout==modules.LAYOUT)
             previous_candidate=candidate
             previous_issues=result['issues']
             if daily and sum(map(len,previous_issues))>1600:
@@ -842,8 +900,8 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
                     (trace_dir/(patient_ref+'_'+source_hash(evidence)[:16]+'_publication_invalid_'+str(_)+'.json')).write_text(json.dumps({'validation_errors':issues,'response':result},ensure_ascii=False,indent=2),encoding='utf-8')
                     continue
             if (cfg.get('backend')=='deepseek_api' and result['verdict']=='approved'
-                    and local_gate(candidate)):
-                protocol_feedback=local_gate(candidate)+['质量门禁未通过，按提示修订并给出引用，再独立复核。']
+                    and screen(candidate)):
+                protocol_feedback=screen(candidate)+['质量门禁未通过，按提示修订并给出引用，再独立复核。']
                 continue
             rounds.append(result)
             citation_rounds.append(dict(native_result_sha256=source_hash(raw_result),bindings=bindings,**(last_wire or {})))
@@ -860,7 +918,7 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
             if result['verdict']=='approved':
                 if cfg.get('backend')=='deepseek_api' and len(rounds)<2:
                     continue  # A separate request must rereview the unchanged exact body.
-                if local_gate(candidate):
+                if screen(candidate):
                     raise ReviewRejected('审核模型通过但确定性质量门禁未通过')
                 receipt={'reviewer_model':cfg['model'],'reviewer_base_url':cfg.get('base_url'),'version':DEEPSEEK_VERSION if cfg.get('backend')=='deepseek_api' else VERSION,'evidence_sha256':source_hash(evidence),
                          'candidate_sha256':source_hash(candidate),'rounds':rounds,

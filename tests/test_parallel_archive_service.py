@@ -452,3 +452,49 @@ def test_no_refresh_during_handoff_and_no_lost_daily_signal():
                                    fatal=False,planning=None,draining=False)
     assert service.should_plan(now,latest,latest,2,2,0,
                                fatal=False,planning=None,draining=False)
+
+
+def test_slow_502_retry_only_for_same_daily_review(monkeypatch):
+    context=dict(kind='daily')
+    monkeypatch.setattr(service,'packet_for',lambda *a:(None,None,dict(publication_context=context),'key'))
+    gate=service.worker.p.gate
+    monkeypatch.delenv('PATIENT_ARCHIVE_CONCISE_REVIEW',raising=False)
+    monkeypatch.setattr(service.worker,'review_slot',lambda *a:dict(status='test',layout=gate.daily_layout()))
+    today=service.worker.policy.now().astimezone(service.worker.policy.TZ).date()
+    def run(**kw):
+        last=dict(error_type='InternalServerError',stage='model_review',attempt_date=str(today),
+                  attempts_today=1,http_status=502,gateway_elapsed_s=302)
+        last.update(kw)
+        return service.process('test','test',None,'m',dict(model='m'),None,{'key':last})
+    assert run()['layout']==gate.concise.LAYOUT
+    assert run(gateway_elapsed_s=6)['layout'] is None
+    assert run(stage='generation')['layout'] is None
+    assert run(http_status=503)['layout'] is None
+    assert run(attempt_date=str(today-dt.timedelta(days=1)))['layout'] is None
+    assert run(attempts_today=5)['defer_reason']=='daily_limit'
+    context['kind']='bootstrap'
+    assert run()['layout'] is None
+    assert not gate.repeat_review.get()
+
+
+def test_modular_retry_only_on_campus_primary_and_new_size_budget(monkeypatch):
+    gate=service.worker.p.gate
+    primary=gate.SEU_PRIMARY
+    context=dict(kind='daily',source_contract='synthetic')
+    monkeypatch.setenv('PATIENT_ARCHIVE_CONCISE_REVIEW','modular_retry')
+    monkeypatch.setattr(service,'packet_for',lambda *a:(None,None,dict(publication_context=context),'key'))
+    monkeypatch.setattr(service.worker,'review_slot',lambda *a:dict(status='test',
+        layout=gate.daily_layout(primary),reason='完整审核证据超限'))
+    today=service.worker.policy.now().astimezone(service.worker.policy.TZ).date()
+    last=dict(error_type='ReviewRejected',stage='model_review',attempt_date=str(today),
+              attempts_today=1,size_block=service.review_budget())
+    def run(previous):
+        return service.process('test','test',None,primary,dict(model=primary),None,{'key':previous})
+    assert run(None)['layout'] is None
+    assert gate.daily_layout(gate.BACKFILL_REVIEWER,retry=True)==gate.concise.LAYOUT
+    result=run(last)
+    assert result['layout']==result['requested_review_layout']==gate.modules.LAYOUT
+    assert result['size_block']==service.review_budget(gate.modules.LAYOUT)
+    assert run(dict(last,size_block=result['size_block']))['status']=='oversize_deferred'
+    assert run(dict(last,attempts_today=3))['status']=='deferred'
+    assert not gate.repeat_review.get()

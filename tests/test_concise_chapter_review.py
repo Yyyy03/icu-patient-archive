@@ -240,3 +240,216 @@ def test_grouped_only_on_retry_by_default(monkeypatch):
         assert gate.daily_layout() is None
     finally:
         gate.repeat_review.reset(token)
+
+
+def test_retry_replays_each_saved_layout_then_reviews_grouped(example,monkeypatch):
+    import httpx
+    monkeypatch.delenv('PATIENT_ARCHIVE_CONCISE_REVIEW',raising=False)
+    packet,seen,run=example
+    def interrupt(_):
+        raise openai.APIConnectionError(request=httpx.Request('POST','https://example.invalid'))
+    with pytest.raises(openai.APIConnectionError):
+        run([[PATCH],interrupt])
+    legacy='daily_without_worksheet_v1'
+    assert [q['input_layout'] for q in seen]==[legacy,legacy]
+    # A new trial starts with a saved v1 revision, then loses the connection
+    # after a fresh v2 edit. Neither saved edit counts as an approval.
+    edit=dict(field=FIELD,old='计划CRRT，未启动',new='计划行CRRT，当日未启动')
+    token=gate.repeat_review.set(True)
+    try:
+        with pytest.raises(openai.APIConnectionError):
+            run([[edit],interrupt])
+    finally:
+        gate.repeat_review.reset(token)
+    assert [q['input_layout'] for q in seen[2:]]==[protocol.LAYOUT]*2
+    assert seen[2]['candidate']==seen[1]['candidate']
+    assert seen[2]['review_phase']=='independent_exact_draft_recheck'
+    final,receipt=run([[]])
+    assert len(seen)==5 and seen[-1]['candidate']==seen[-2]['candidate']==final
+    assert [r['verdict'] for r in receipt['rounds']]==['revise','revise','approved']
+    assert [r['input_layout'] for r in receipt['citation_rounds']]==[legacy,protocol.LAYOUT,protocol.LAYOUT]
+    pub.verify_native_rounds(packet,receipt,gate.SEU_ENDPOINT)
+    tampered=copy.deepcopy(receipt)
+    tampered['citation_rounds'][0]['input_layout']=protocol.LAYOUT
+    with pytest.raises(gate.ReviewRejected):
+        pub.verify_native_rounds(packet,tampered,gate.SEU_ENDPOINT)
+
+def test_module_ranges_windows_and_coverage():
+    def encoded(fields):
+        return json.dumps(fields, ensure_ascii=False)
+    fields={'doctor_advice':'有引号 "checkout": 和转义\n'*50,
+            'checkout':{'unit':'mmol/L', 'a':['}']}, 'monitor':'片段'*500,
+            'operation_record':'手术。'*90, 'extra':'其他。'}
+    ev=[dict(source_id='raw:1',text=encoded(fields)),
+        dict(source_id='raw_crossday:1',text='跨夜'),
+        dict(source_id='new_daily:'+DAY,text='草稿：'+encoded({'orders_execution':'医嘱'})),
+        dict(source_id='previous_chapter5',text='旧版')]
+    m=gate.modules
+    ranges=m.field_ranges(ev[0]['text'])
+    assert [x[2] for x in ranges]==['orders','measurements','measurements','course','course']
+    assert m.field_ranges('unparsed')==m.field_ranges('{"unfinished":')==[]
+    assert m.field_ranges('{"a":1}尾部还有其他资料')==[]
+    parts,_=gate.source_citations.build(ev)
+    by_module=m.by_module(parts)
+    assert any(p['original_source_id'].startswith('new_daily:') for p in by_module['orders'])
+    assert any(p['text']=='跨夜' for p in by_module['measurements'])
+    assert all(not p['original_source_id'].startswith('previous') for v in by_module.values() for p in v)
+    assert any(p in by_module['orders'] for p in by_module['measurements'])
+    windows=list(m.windows(parts,900))
+    assert all(len(json.dumps(w,ensure_ascii=False,separators=(',',':')))<=900 for _,w in windows)
+    for name,spans in by_module.items():
+        assert list(dict.fromkeys(p['citation_id'] for k,w in windows if k==name for p in w))==[
+            p['citation_id'] for p in spans]
+    with pytest.raises(ValueError):
+        list(m.windows(parts,10))
+
+
+def test_module_proof_and_flexible_length(example,monkeypatch):
+    packet,seen,run=example
+    monkeypatch.setenv('PATIENT_ARCHIVE_CONCISE_REVIEW','modular')
+    monkeypatch.setitem(BODY['chapter5'],'transfer_exam_results','检查。'*640)
+    assert gate.local_gate(BODY)==['exams_too_long']
+    assert not gate.local_gate(BODY,flexible=True)
+    assert gate.chapter_limits(13,flexible=True)==(2200,2000)
+    assert gate.chapter_limits(14,flexible=True)==(3200,2600)
+    final,receipt=run([[PATCH],[]])
+    assert seen[-1]['candidate']==final and len(seen)==2
+    for req in seen:
+        assert req['input_layout']==gate.modules.LAYOUT and 'over_limit_fields' not in req
+        assert req['max_chars']=={'trend':2200,'transfer_exam_results':2000}
+        assert req['module_index']['measurements']
+        assert req['sources']['previous_chapter5']
+    pub.verify_native_rounds(packet,receipt,gate.SEU_ENDPOINT)
+    binding=receipt['citation_rounds'][-1]
+    path=Path(binding['native_wire_file'])
+    original=json.loads(path.read_text('utf8'))
+    for key in ('module_index','max_chars','required_coverage_keys','prompt','target_date','sources'):
+        wire=copy.deepcopy(original)
+        if key=='prompt':
+            wire['messages'][0]['content']+='覆盖审核规则'
+        else:
+            q=copy.deepcopy(seen[-1])
+            del q[key]
+            wire['messages'][1]['content']=json.dumps(q)
+        path.write_text(json.dumps(wire),encoding='utf8')
+        binding['native_wire_sha256']=hashlib.sha256(path.read_bytes()).hexdigest()
+        with pytest.raises(gate.ReviewRejected):
+            pub.verify_native_rounds(packet,receipt,gate.SEU_ENDPOINT)
+
+
+def test_module_no_whitespace_churn(example,monkeypatch):
+    _,seen,run=example
+    monkeypatch.setenv('PATIENT_ARCHIVE_CONCISE_REVIEW','modular')
+    edit=dict(field=FIELD,old='术后',new='术 后')
+    with pytest.raises(gate.ReviewRejected,match='无有效修订'):
+        run([[edit],[edit]])
+    assert len(seen)==2 and seen[-1]['candidate']==BODY
+    assert not gate.modules.ineffective({'chapter5':{'k':'剂量1 2'}},{'chapter5':{'k':'剂量12'}})
+
+
+def test_module_never_approve_over_limit_or_drop_lines(example,monkeypatch):
+    packet,seen,run=example
+    monkeypatch.setenv('PATIENT_ARCHIVE_CONCISE_REVIEW','modular')
+    packet['sources'][0]['text']='已启动CRRT。'
+    monkeypatch.setitem(BODY['chapter5'],'transfer_exam_results','检'*2001)
+    with pytest.raises(gate.ReviewRejected):
+        run([[],[],[]])
+    assert len(seen)==3
+    assert all(q['over_limit_fields']['transfer_exam_results']['minimum_reduction']==1 for q in seen)
+    assert all(q['candidate']==BODY for q in seen)
+
+
+def test_census_matches_exact_daily_receipt():
+    import audit_incremental_publications as audit
+    summary=BODY['chapter5']
+    r=dict(publication_context=dict(kind='daily',source_contract='frozen'),
+           rounds=[dict(verdict='revise'),dict(verdict='approved')],
+           citation_rounds=[{},dict(input_layout=gate.modules.LAYOUT)])
+    row=dict(publication_sha256=gate.fingerprint(summary),daily_set_sha256='abc',
+             standard_version=gate.DEEPSEEK_VERSION,receipt_json=json.dumps(r))
+    assert audit.has_modular_review(summary,'abc',[row])
+    assert not audit.has_modular_review(summary,'def',[row])
+    for key in row:
+        assert not audit.has_modular_review(summary,'abc',[{**row,key:'unknown'}])
+
+
+def test_modular_corrects_changed_approval_and_requires_final_reread(example,monkeypatch):
+    packet,seen,run=example
+    monkeypatch.setenv('PATIENT_ARCHIVE_CONCISE_REVIEW','modular')
+    def incorrect(q):
+        return dict(reply(q['candidate'],[PATCH]),verdict='approved',issues=[])
+    final,proof=run([incorrect,[PATCH],[]])
+    assert len(proof['rounds'])==2 and seen[1]['candidate']==BODY
+    assert '上次批准时修改了' in str(seen[1]['local_issues'])
+    assert seen[2]['candidate']==final and final!=BODY
+    pub.verify_native_rounds(packet,proof,gate.SEU_ENDPOINT)
+
+
+def test_modular_replay_keeps_legacy_chain_and_active_budget(example,monkeypatch):
+    import httpx
+    packet,seen,run=example
+    def interrupt(_):
+        raise openai.APIConnectionError(request=httpx.Request('POST','https://example.invalid'))
+    monkeypatch.setenv('PATIENT_ARCHIVE_CONCISE_REVIEW','original')
+    monkeypatch.setitem(BODY['chapter5'],'transfer_exam_results','检'*1720)
+    with pytest.raises(openai.APIConnectionError):
+        run([[PATCH],interrupt])
+    monkeypatch.setenv('PATIENT_ARCHIVE_CONCISE_REVIEW','modular_retry')
+    token=gate.repeat_review.set(True)
+    try:
+        final,proof=run([[]])
+    finally:
+        gate.repeat_review.reset(token)
+    assert len(seen)==3 and seen[-1]['candidate']==seen[1]['candidate']==final
+    assert seen[1]['over_limit_fields'] and 'over_limit_fields' not in seen[-1]
+    assert not seen[-1]['local_issues']
+    assert [r['input_layout'] for r in proof['citation_rounds']]==[
+        'daily_without_worksheet_v1',gate.modules.LAYOUT]
+    pub.verify_native_rounds(packet,proof,gate.SEU_ENDPOINT)
+
+
+def test_disabled_trial_never_replays_its_cached_edit(example,monkeypatch):
+    import httpx
+    _,seen,run=example
+    def interrupt(_):
+        raise openai.APIConnectionError(request=httpx.Request('POST','https://example.invalid'))
+    monkeypatch.setenv('PATIENT_ARCHIVE_CONCISE_REVIEW','modular')
+    with pytest.raises(openai.APIConnectionError):
+        run([[PATCH],interrupt])
+    monkeypatch.setenv('PATIENT_ARCHIVE_CONCISE_REVIEW','original')
+    run([[PATCH],[]])
+    assert seen[2]['candidate']==BODY
+    assert all(r['input_layout']=='daily_without_worksheet_v1' for r in seen[2:])
+
+
+def test_overflow_from_first_revision_switches_only_next_recheck(example,monkeypatch):
+    packet,seen,run=example
+    monkeypatch.setenv('PATIENT_ARCHIVE_CONCISE_REVIEW','modular_retry')
+    patch=dict(field='transfer_exam_results',old='检查未记录。',new='检'*1720)
+    final,proof=run([[PATCH,patch],[]])
+    assert [r['input_layout'] for r in seen]==['daily_without_worksheet_v1',gate.modules.LAYOUT]
+    assert seen[-1]['candidate']==final
+    assert seen[-1]['local_issues']==[] and 'over_limit_fields' not in seen[-1]
+    assert seen[-1]['review_phase']=='independent_exact_draft_recheck'
+    pub.verify_native_rounds(packet,proof,gate.SEU_ENDPOINT)
+
+
+def test_ordinary_edit_keeps_original_review(example,monkeypatch):
+    _,seen,run=example
+    monkeypatch.setenv('PATIENT_ARCHIVE_CONCISE_REVIEW','modular_retry')
+    run([[PATCH],[]])
+    assert all(q['input_layout']=='daily_without_worksheet_v1' for q in seen)
+
+
+def test_offline_pilot_preserves_input_and_counts_only_length(example,monkeypatch):
+    import evaluate_modular_review as trial
+    packet,seen,run=example
+    monkeypatch.setenv('PATIENT_ARCHIVE_CONCISE_REVIEW','original')
+    _,proof=run([[PATCH],[]])
+    wire=json.loads(Path(proof['citation_rounds'][0]['native_wire_file']).read_text('utf8'))
+    copy_before=copy.deepcopy(seen[0])
+    stats=trial.offline([(packet,wire,seen[0],None)])
+    assert seen[0]==copy_before
+    assert stats['totals']['verified_inputs']==stats['totals']['old_revise']==1
+    assert stats['totals']['fixed_size_only']==0
+    assert 'passed' not in stats['per_input'][0]

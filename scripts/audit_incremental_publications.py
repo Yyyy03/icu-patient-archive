@@ -11,6 +11,27 @@ import sync_patient_archives_db as sync
 import gpt_publication_gate as gate
 
 
+def has_modular_review(summary, digest, receipts):
+    """Recognise limits only for this exact published version and day set."""
+    fingerprint = gate.fingerprint(summary)
+    for row in receipts:
+        if (row.get('publication_sha256') != fingerprint or row.get('daily_set_sha256') != digest
+                or row.get('standard_version') != gate.DEEPSEEK_VERSION):
+            continue
+        try:
+            receipt = json.loads(row['receipt_json'])
+            context = receipt['publication_context']
+            if (context['kind'] == 'daily' and context.get('source_contract')
+                    and len(receipt['rounds']) >= 2
+                    and receipt['rounds'][-1]['verdict'] == 'approved'
+                    and len(receipt['rounds']) == len(receipt['citation_rounds'])
+                    and receipt['citation_rounds'][-1]['input_layout'] == gate.modules.LAYOUT):
+                return True
+        except (KeyError, TypeError, IndexError, ValueError):
+            continue
+    return False
+
+
 def matching_daily_approvals(receipts):
     """Index actually approved daily bodies, not generator model labels."""
     result = collections.defaultdict(list)
@@ -95,7 +116,8 @@ def main():
                 approved_summary = False
                 if summary:
                     candidate = {'chapter5': {k: str(summary.get(k) or '') for k in gate.FIELDS}}
-                    flags.extend(gate.local_gate(candidate))
+                    digest = db.daily_set_sha256(rows)
+                    flags.extend(gate.local_gate(candidate, flexible=has_modular_review(summary, digest, receipts[pid])))
                     if any(not value.strip() for value in candidate['chapter5'].values()):
                         flags.append('empty_chapter5_field')
                     line_dates = re.findall(r'(?m)^(\d{4}-\d{2}-\d{2})\s*[:：]', summary['post_transfer_condition'])
@@ -103,7 +125,6 @@ def main():
                         flags.append('daily_short_summary_date_mismatch')
                     if dates and str(summary.get('summary_through_date'))[:10] != dates[-1]:
                         flags.append('summary_cutoff_mismatch')
-                    digest = db.daily_set_sha256(rows)
                     if summary.get('daily_set_sha256') != digest:
                         flags.append('daily_set_hash_mismatch')
                     approved_summary = any(

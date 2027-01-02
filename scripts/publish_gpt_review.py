@@ -76,14 +76,25 @@ def verify_native_rounds(packet, original, endpoint):
             native=gate.parse_review_response(choice['message']['content'])
             expected,round_lookup=segments,lookup
             layout=binding.get('input_layout')
-            if request.get('input_layout')!=layout or layout not in (None,'daily_without_worksheet_v1',gate.concise.LAYOUT):
+            if request.get('input_layout')!=layout or layout not in (None,'daily_without_worksheet_v1',gate.concise.LAYOUT,gate.modules.LAYOUT):
                 raise gate.ReviewRejected('审核输入版本不一致')
             if layout:
                 expected=gate.compact_segments(sources,packet['publication_context'],segments)
                 if not expected:
                     raise gate.ReviewRejected('无法验证精简审核输入')
                 round_lookup={x['citation_id']:x for x in expected}
-            if layout==gate.concise.LAYOUT:
+            if layout==gate.modules.LAYOUT:
+                dates=request.get("publication_requirements",{}).get("expected_archive_dates")
+                days=len(dates) if dates else gate.chapter_lengths(previous)[1]
+                trend,exam=gate.modules.limits(days)
+                if (endpoint!=gate.SEU_ENDPOINT or request.get('module_index')!=gate.modules.module_index(expected)
+                        or request.get('max_chars')!={'trend':trend,'transfer_exam_results':exam}
+                        or len(value['messages'])!=2 or value['messages'][0]!={'role':'system',
+                            'content':gate.modular_system()+gate.DAILY_CONTEXT_NOTE}
+                        or value['messages'][1]['role']!='user'
+                        or sorted(request.get('required_coverage_keys',[]))!=sorted('chapter5.'+k for k in gate.FIELDS)):
+                    raise gate.ReviewRejected('分模块审核来源索引、提示词或字数约束不符')
+            if layout in (gate.concise.LAYOUT,gate.modules.LAYOUT):
                 if (set(previous)!={'chapter5'} or set(previous['chapter5'])!=set(gate.FIELDS)
                         or request.get('target_date')!=packet['publication_context']['target_date']
                         or choice['message'].get('refusal')):
@@ -182,10 +193,17 @@ def publish(connection, packet, decision):
         approved=result['verdict']=='approved'
     if is_deepseek and len(rounds)<2:
         raise gate.ReviewRejected('DeepSeek须独立二次请求复核精确稿')
-    if not approved or gate.local_gate(candidate): raise gate.ReviewRejected('最终稿没有通过全部质量门禁')
+    if not approved: raise gate.ReviewRejected('最终稿没有通过全部质量门禁')
     title_error=section_title_error(packet,candidate)
     if title_error: raise gate.ReviewRejected(title_error)
     provenance=api_provenance(packet,decision,candidate) if is_deepseek else {}
+    proof=provenance.get('citation_rounds') or []
+    flexible=bool(proof and packet.get('publication_context',{}).get('kind')=='daily'
+                  and packet['publication_context'].get('source_contract')
+                  and proof[-1].get('input_layout')==gate.modules.LAYOUT)
+    problems=gate.local_gate(candidate,flexible=True) if flexible else gate.local_gate(candidate)
+    if problems:
+        raise gate.ReviewRejected('最终稿没有通过全部质量门禁')
     pid=resolve_patient(connection,packet['patient_ref'])
     # Recheck evidence and published snapshot inside the publication transaction.
     with connection.cursor() as cur:

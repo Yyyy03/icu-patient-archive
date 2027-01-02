@@ -201,10 +201,6 @@ def process(pid,ref,day,model,cfg,generator,ledger):
     if not item:
         return dict(status='replan')
     last = ledger.get(item[3])
-    # A fixed snapshot above the input budget cannot be retried unchanged.
-    if (last and last.get('size_block') == review_budget()
-            and last.get('error_type') == 'ReviewRejected'):
-        return dict(status='oversize_deferred')
     if not worker.policy.eligible(last,worker.policy.now(),attempt_limit(last)):
         return dict(status='deferred',defer_reason=defer_reason(last,worker.policy.now()),
                     previous_error=(last or {}).get('error_type'))
@@ -219,22 +215,32 @@ def process(pid,ref,day,model,cfg,generator,ledger):
         model=cfg['model']
     if model in cfg.get('cooling_models',()):
         return dict(status='deferred',defer_reason='reviewer_cooldown')
-    # Preserve the full first review. Bound repeats on the same rejected snapshot.
-    repeat = bool(last and last.get('error_type')=='ReviewRejected'
-                  and worker.policy.attempts_today(last,worker.policy.now()))
+    # Only the same packet within the existing daily attempt budget qualifies.
+    # A slow 502 can be a gateway timeout even if no response body was captured.
+    repeat=bool(last and worker.policy.attempts_today(last,worker.policy.now())
+                and (last.get('error_type')=='ReviewRejected' or
+                     (context['kind']=='daily' and last.get('stage')=='model_review'
+                      and last.get('http_status')==502 and pressure_signal(last)=='SlowGateway')))
+    # A different, lossless wire layout can fit where v1 did not. Never
+    # keep submitting the same oversize snapshot under the same budget.
+    layout=worker.p.gate.daily_layout(model,retry=repeat) if context['kind']=='daily' else None
+    budget=review_budget(layout)
+    if last and last.get('size_block')==budget and last.get('error_type')=='ReviewRejected':
+        return dict(status='oversize_deferred')
     token=worker.p.gate.repeat_review.set(repeat)
     try:
         event = worker.review_slot(item,{ref:pid},cfg,model)
     finally:
         worker.p.gate.repeat_review.reset(token)
-    event.update(generator_model=context.get('daily_generator_model'),reused_draft=reused)
+    event.update(generator_model=context.get('daily_generator_model'),reused_draft=reused,
+                 requested_review_layout=layout or 'default')
     if event.get('reason','').startswith(('完整审核请求含引用定位信息超限','完整审核证据超限')):
-        event['size_block'] = review_budget()
+        event['size_block'] = budget
     return event
 
 
-def review_budget():
-    return (worker.p.gate.daily_layout() or 'incremental-v4')+':'+str(worker.p.gate.review_char_limit())
+def review_budget(layout=None):
+    return (layout or 'incremental-v4')+':'+str(worker.p.gate.review_char_limit())
 
 
 def attempt_limit(last):
@@ -393,6 +399,7 @@ def should_plan(now, end, proposed, stamp, signal, next_plan, *, fatal, planning
 
 
 def serve():
+    os.environ.setdefault('PATIENT_ARCHIVE_CONCISE_REVIEW','modular_retry')
     cfg=worker.p.gate.review_config()
     if cfg.get('backend')!='deepseek_api':
         raise RuntimeError('Independent review is required')
@@ -514,7 +521,7 @@ def serve():
                     worker.save_review_event(ledger,event['packet_sha256'],event,max(backoff,event.get('retry_after_s',0)))
                 job.audit(out/('events_'+str(now.date())+'.jsonl'),{k:event[k] for k in
                     ('patient_ref','lane','at','elapsed_s','status','defer_reason','http_status','retry_after_s','gateway_elapsed_s','reviewer_model','error_type','packet_sha256',
-                     'stage','category','validation_code','generator_model','reused_draft','previous_error') if k in event})
+                     'stage','category','validation_code','generator_model','reused_draft','previous_error','requested_review_layout') if k in event})
                 lane_counts=counts.setdefault(lane,{})
                 status=event['status']
                 lane_counts[status]=lane_counts.get(status,0)+1
@@ -643,6 +650,7 @@ def serve():
             worker.write(out/'latest.json',dict(started=started,heartbeat=str(now),through=str(end),planning=planning is not None,paused=len(paused),
                 review_models=review_models,backfill_generators=list(hashes),daily_model=generator.model,
                 daily_review_mode=worker.p.gate.daily_review_mode(),daily_prompt=job.sync.DAILY_PROMPT_VERSION,
+                review_retry_version='per-round-v3',
                 glm_503_streak=glm_streak,glm_cooldown_s=max(0,int(cooldown.get('glm5.3-flash',0)-time.monotonic())),
                 official_state=official_state,official_active=len(direct),official_limit=len(direct_slots),
                 official_cooldown_s={m:max(0,int(cooldown.get(m,0)-time.monotonic())) for m in direct_generators},
