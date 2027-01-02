@@ -76,14 +76,22 @@ def verify_native_rounds(packet, original, endpoint):
             native=gate.parse_review_response(choice['message']['content'])
             expected,round_lookup=segments,lookup
             layout=binding.get('input_layout')
-            if request.get('input_layout')!=layout or layout not in (None,'daily_without_worksheet_v1'):
+            if request.get('input_layout')!=layout or layout not in (None,'daily_without_worksheet_v1',gate.concise.LAYOUT):
                 raise gate.ReviewRejected('审核输入版本不一致')
             if layout:
                 expected=gate.compact_segments(sources,packet['publication_context'],segments)
                 if not expected:
                     raise gate.ReviewRejected('无法验证精简审核输入')
                 round_lookup={x['citation_id']:x for x in expected}
-            expanded,selected=gate.source_citations.materialize(native,round_lookup,sources)
+            if layout==gate.concise.LAYOUT:
+                if (set(previous)!={'chapter5'} or set(previous['chapter5'])!=set(gate.FIELDS)
+                        or request.get('target_date')!=packet['publication_context']['target_date']
+                        or choice['message'].get('refusal')):
+                    raise gate.ReviewRejected('精简审核与原稿或目标日不一致')
+                expected=gate.concise.grouped(expected)
+                if json.dumps(request['sources'],ensure_ascii=False)!=json.dumps(expected,ensure_ascii=False):
+                    raise gate.ReviewRejected('原始片段或顺序不一致')
+            expanded,selected=gate.expand_review(native,layout,round_lookup,sources)
             valid=(value['base_url'].rstrip('/')==endpoint
                    and value['parameters']['model']==original['reviewer_model']
                    and ((original['reviewer_model'] not in gate.BOOTSTRAP_MODELS and not gate.official_backfill.get())
@@ -166,7 +174,7 @@ def publish(connection, packet, decision):
     approved=False
     for result in rounds:
         gate.check_response(result,candidate,packet['sources'])
-        gate.check_daily_source_coverage(result,packet.get('publication_context',{}))
+        gate.check_daily_source_coverage(result,packet.get('publication_context',{}),packet['sources'])
         # A separate DeepSeek check may revoke a provisional approval and revise.
         # Preserve that full history; the final exact candidate still needs approval.
         if (approved and not is_deepseek) or result['verdict']=='blocked': raise gate.ReviewRejected('审核轮次无效或需人工核对')

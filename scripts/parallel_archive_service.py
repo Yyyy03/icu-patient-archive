@@ -20,7 +20,9 @@ def cutoff(now):
 
 
 def daily_signal(now):
-    worker.write(request, dict(through=str(cutoff(now)), requested_at=now.isoformat()))
+    signal=dict(through=str(cutoff(now)), requested_at=now.isoformat())
+    worker.write(request,signal)
+    job.audit(out/'daily_signals.jsonl',signal)
 
 
 def recent_cohort(groups, latest, end):
@@ -232,7 +234,7 @@ def process(pid,ref,day,model,cfg,generator,ledger):
 
 
 def review_budget():
-    return 'incremental-v4:' + str(worker.p.gate.review_char_limit())
+    return (worker.p.gate.daily_layout() or 'incremental-v4')+':'+str(worker.p.gate.review_char_limit())
 
 
 def attempt_limit(last):
@@ -333,7 +335,22 @@ def parallel_gap_index(queue, end, archived):
     return None
 
 
-def auxiliary_pause(event, is_extra):
+def glm_outages(streak, event):
+    # A reused packet does not exercise the generator. A downstream review
+    # failure following fresh generation is still evidence of recovery.
+    if event.get('generator_model')!='glm5.3-flash' or event.get('reused_draft'):
+        return streak
+    if event.get('stage')=='generation' and event.get('http_status')==503:
+        return min(3,streak+1)
+    if event.get('stage') not in (None,'generation'):
+        return 0
+    return streak
+
+
+def auxiliary_pause(event, is_extra, streak=1):
+    if (event.get('http_status')==503 and
+            (event.get('reviewer_model') or event.get('generator_model'))=='glm5.3-flash'):
+        return max(900 * 2**max(0,min(streak,3)-1),event.get('retry_after_s') or 0)
     error=pressure_signal(event)
     if error=='RateLimitError' or event.get('retry_after_s'):
         return max(120,event.get('retry_after_s') or 0)
@@ -424,6 +441,7 @@ def serve():
     next_dispatch={}
     paused={}
     failures={}
+    glm_streak=0
     failed_generators={}
     with ThreadPoolExecutor(max_workers=len(slots)+1) as pool:
         while True:
@@ -495,7 +513,8 @@ def serve():
                 was_direct=ref in direct
                 direct.discard(ref)
                 fatal |= bool(event.get('fatal_configuration')) and not was_direct
-                pause=0 if was_direct else auxiliary_pause(event,ref in extra)
+                glm_streak=glm_outages(glm_streak,event)
+                pause=0 if was_direct else auxiliary_pause(event,ref in extra,glm_streak)
                 if auxiliary and pause:
                     cooldown[auxiliary.model]=max(cooldown.get(auxiliary.model,0),time.monotonic()+pause)
                 if ref in extra:
@@ -614,6 +633,8 @@ def serve():
                 rotation_dirty=False
             worker.write(out/'latest.json',dict(started=started,heartbeat=str(now),through=str(end),planning=planning is not None,paused=len(paused),
                 review_models=review_models,backfill_generators=list(hashes),daily_model=generator.model,
+                daily_review_mode=worker.p.gate.daily_review_mode(),daily_prompt=job.sync.DAILY_PROMPT_VERSION,
+                glm_503_streak=glm_streak,glm_cooldown_s=max(0,int(cooldown.get('glm5.3-flash',0)-time.monotonic())),
                 official_state=official_state,official_active=len(direct),official_limit=len(direct_slots),
                 official_cooldown_s={m:max(0,int(cooldown.get(m,0)-time.monotonic())) for m in direct_generators},
                 planned_routes=[dict(generator=g,reviewer=r) for g,r in routes.values()],

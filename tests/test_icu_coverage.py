@@ -73,6 +73,8 @@ def test_recent_cohort_filters_ids_not_prior_source_days(monkeypatch,tmp_path):
     monkeypatch.setattr(service.job.db,'connect_database',lambda:conn)
     monkeypatch.setattr(service.worker,'OUT',tmp_path)
     (tmp_path/'attempts.json').write_text('{}')
+    monkeypatch.setattr(service.worker,'STATE',tmp_path/'blocked.json')
+    service.worker.STATE.write_text('{"known_source_blocked_refs":[]}',encoding='utf8')
     result=audit.evaluate(audit.collect(cut,2))['example']
     assert result['timeline'][0]['imported'] and result['missing_archive']==str(cut)
     for sql,args in conn.queries[-2:]:

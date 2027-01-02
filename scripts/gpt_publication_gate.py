@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 from functools import lru_cache
 import exact_source_citations as source_citations
+import concise_chapter_review as concise
 
 VERSION = 'chapter5-independent-gpt-v1'  # Legacy packet format retained.
 DEEPSEEK_VERSION = 'chapter5-independent-deepseek-v1'
@@ -189,7 +190,7 @@ def parse_review_response(text):
 def check_response(payload, candidate, evidence):
     if not isinstance(payload,dict) or set(payload) != {'verdict','issues','candidate','coverage'}:
         raise ReviewRejected('独立审核结构不完整')
-    if payload['verdict'] not in {'approved','revise','blocked'} or not isinstance(payload['issues'],list) or not all(isinstance(x,str) for x in payload['issues']):
+    if not isinstance(payload['verdict'],str) or payload['verdict'] not in {'approved','revise','blocked'} or not isinstance(payload['issues'],list) or not all(isinstance(x,str) for x in payload['issues']):
         raise ReviewRejected('独立审核状态无效')
     proposed = payload['candidate']
     if not isinstance(proposed,dict) or set(proposed)!=set(candidate):
@@ -274,13 +275,17 @@ def local_gate(candidate):
     return problems
 
 
-def check_daily_source_coverage(result, publication_context):
+def check_daily_source_coverage(result, publication_context, evidence=()):
     """Require raw citations when approving a new-contract chapter update."""
     if not publication_context.get('source_contract') or result['verdict'] != 'approved':
         return
     citations = result['coverage']['chapter5.post_transfer_condition']
     if not any(citation['source_id'].startswith(('raw:', 'raw_crossday:')) for citation in citations):
         raise ReviewRejected('新增病情必须引用对应原始病历，不能只引用派生档案或旧摘要')
+    if publication_context.get('kind')=='daily' and publication_context.get('target_date'):
+        problems=concise.critical_conflicts(result['candidate'],publication_context['target_date'],evidence)
+        if problems:
+            raise ReviewRejected('。'.join(problems))
 
 
 @lru_cache(maxsize=2)
@@ -393,6 +398,33 @@ def compact_segments(evidence, context, segments):
 
 def review_char_limit():
     return int(os.environ.get('PATIENT_ARCHIVE_REVIEW_MAX_INPUT_CHARS','220000'))
+
+
+def daily_review_mode():
+    mode=os.getenv('PATIENT_ARCHIVE_CONCISE_REVIEW','retry')
+    return mode if mode in ('retry','grouped') else 'original'
+
+
+def daily_layout():
+    # Keep the established first assessment. Only a new attempt on the same
+    # rejected snapshot can opt into the pilot. Never change a saved v1 edit.
+    mode=daily_review_mode()
+    if mode=='grouped' or (mode=='retry' and repeat_review.get()):
+        return concise.LAYOUT
+    return None
+
+
+def expand_review(native, layout, lookup, evidence):
+    try:
+        result=concise.citation_arrays(native) if layout==concise.LAYOUT else native
+        expanded,bindings=source_citations.materialize(result,lookup,evidence)
+        if layout==concise.LAYOUT:
+            for binding in bindings:
+                if isinstance(native['coverage'][binding['field']],str):
+                    binding['native_encoding']='explicit_id_text'
+        return expanded,bindings
+    except (ValueError,TypeError) as exc:
+        raise ReviewRejected(str(exc)) from exc
 
 
 def protocol_hint(result, candidate=None):
@@ -646,6 +678,16 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
             max_rounds=min(max_rounds,5)
         previous_issues=[]
         focused=use_citation_ids and (publication_context or {}).get('kind')=='daily'
+        kept=compact_segments(evidence,publication_context,segments) if can_compact and use_citation_ids else None
+        short_layout=daily_layout()
+        if saved and daily_review_mode()=='retry' and saved[0].get('input_layout')==concise.LAYOUT:
+            short_layout=concise.LAYOUT
+        if not (focused and kept is not None and cfg.get('base_url','').rstrip('/')==SEU_ENDPOINT
+                and set(candidate)=={'chapter5'} and set(candidate['chapter5'])==set(FIELDS)
+                and (not saved or saved[0].get('input_layout')==short_layout)):
+            short_layout=None
+        if short_layout==concise.LAYOUT:
+            max_rounds=min(4,max_rounds)
         # Cache replay is local. Reserve one independent verdict after the last edit.
         protocol_retries=2 if focused else 0
         remaining=max_rounds
@@ -703,18 +745,22 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
                         'trend 仅指末行，不可减少逐日行。必须在 candidate 中实际完成修改，'
                         '不可只在 issues 里描述修改计划。复验后仍无法保全关键事实则 blocked。')
                 messages[-1]['content']=json.dumps(payload,ensure_ascii=False,separators=(',',':'))
-            compact=False
+            layout=None
             round_lookup=lookup
-            if can_compact and use_citation_ids:
-                kept=compact_segments(evidence,publication_context,segments)
-                if kept is not None:
-                    payload=json.loads(messages[-1]['content'])
+            if kept is not None:
+                payload=json.loads(messages[-1]['content'])
+                if short_layout:
+                    expected=(publication_requirements or {}).get('expected_archive_dates')
+                    limits=chapter_limits(len(expected) if expected else chapter_lengths(candidate)[1])
+                    concise.prepare(payload,kept,limits)
+                    messages[0]['content']=concise.SYSTEM
+                else:
                     payload['sources']=kept
                     payload['input_layout']='daily_without_worksheet_v1'
-                    messages[-1]['content']=json.dumps(payload,ensure_ascii=False,separators=(',',':'))
-                    messages[0]['content']+='\n本轮保留完整原始记录与每日草稿，未附重复的预处理工作表。逐项引用原文，不得根据草稿自证。'
-                    round_lookup={x['citation_id']:x for x in kept}
-                    compact=True
+                layout=payload['input_layout']
+                messages[-1]['content']=json.dumps(payload,ensure_ascii=False,separators=(',',':'))
+                messages[0]['content']+='\n本轮保留完整原始记录与每日草稿，未附重复的预处理工作表。逐项引用原文，不得根据草稿自证。'
+                round_lookup={x['citation_id']:x for x in kept}
             if (daily and previous_issues and
                     len(json.dumps(messages,ensure_ascii=False,separators=(',',':')))>review_char_limit()):
                 # Optional navigation must not push a complete evidence set over budget.
@@ -738,11 +784,10 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
             try:
                 bindings=[]
                 if use_citation_ids:
-                    try:expanded,bindings=source_citations.materialize(raw_result,round_lookup,evidence)
-                    except (ValueError,TypeError) as exc:raise ReviewRejected(str(exc)) from exc
+                    expanded,bindings=expand_review(raw_result,layout,round_lookup,evidence)
                 else:expanded=raw_result
                 result=check_response(expanded,candidate,evidence)
-                check_daily_source_coverage(result,publication_context or {})
+                check_daily_source_coverage(result,publication_context or {},evidence)
             except ReviewRejected as exc:
                 if cfg.get('backend')!='deepseek_api':
                     raise
@@ -754,7 +799,10 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
                 if protocol_retries:
                     protocol_retries-=1
                     remaining+=1
-                protocol_feedback=[protocol_hint(raw_result,candidate if daily else None)+str(exc)+('：按response_contract返回全部字段，coverage每条只含给定citation_id，不要自行抄写或改写引文。' if use_citation_ids else '：严格按照response_contract完整返回全部字段，不得增加字段。quote必须逐字复制sources中连续原文，不得使用省略号、转述或拼接。')]
+                if layout==concise.LAYOUT:
+                    protocol_feedback=[str(exc)+'。按 required_coverage_keys 给出编号数组。四栏必须完整返回。通过时逐字不变，修订时返回完整修订稿。']
+                else:
+                    protocol_feedback=[protocol_hint(raw_result,candidate if daily else None)+str(exc)+('：按response_contract返回全部字段，coverage每条只含给定citation_id，不要自行抄写或改写引文。' if use_citation_ids else '：严格按照response_contract完整返回全部字段，不得增加字段。quote必须逐字复制sources中连续原文，不得使用省略号、转述或拼接。')]
                 continue
             protocol_feedback=[]
             if daily and result['verdict']=='revise':
@@ -771,7 +819,7 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
                         protocol_feedback.append('上次返回的 candidate 与输入逐字相同，所述修改没有出现在正文中。')
                     else:
                         protocol_feedback.append('上次修改缺少具体问题说明，请列出对应字段、问题及证据。')
-                    protocol_feedback.append('重新独立核实。存在具体错漏须在完整正文中一次修正并用 revise，'
+                    protocol_feedback.append('重新独立核实。存在具体错漏须一次修正并用 revise，'
                                              '没有实质问题且校验全部通过才可原样 approved，无法解决的关键问题须 blocked。')
                     continue
                 if result['candidate']==initial_candidate or any(r['candidate']==result['candidate'] for r in rounds):
@@ -789,20 +837,20 @@ def review_and_repair(candidate, evidence, patient_ref, *, requester=None, publi
             if result['verdict']=='approved' and candidate_validator:
                 issues=candidate_validator(result['candidate'])
                 if issues:
-                    protocol_feedback=issues+['发布格式校验未通过，不能批准。请按publication_requirements返回完整修订稿（verdict=revise），修订后另行独立复核；不要改写来源事实。']
+                    protocol_feedback=issues+['发布格式校验未通过，不能批准。请按publication_requirements修正（verdict=revise），修订后另行独立复核；不要改写来源事实。']
                     trace_dir=Path('output/deepseek_review/traces');trace_dir.mkdir(parents=True,exist_ok=True)
                     (trace_dir/(patient_ref+'_'+source_hash(evidence)[:16]+'_publication_invalid_'+str(_)+'.json')).write_text(json.dumps({'validation_errors':issues,'response':result},ensure_ascii=False,indent=2),encoding='utf-8')
                     continue
             if (cfg.get('backend')=='deepseek_api' and result['verdict']=='approved'
                     and local_gate(candidate)):
-                protocol_feedback=local_gate(candidate)+['质量门禁未通过，按提示修订后返回完整 revise 和引用，再独立复核。']
+                protocol_feedback=local_gate(candidate)+['质量门禁未通过，按提示修订并给出引用，再独立复核。']
                 continue
             rounds.append(result)
             citation_rounds.append(dict(native_result_sha256=source_hash(raw_result),bindings=bindings,**(last_wire or {})))
             if previous_feedback:
                 citation_rounds[-1]['retry_feedback']=previous_feedback
-            if compact:
-                citation_rounds[-1]['input_layout']='daily_without_worksheet_v1'
+            if layout:
+                citation_rounds[-1]['input_layout']=layout
             if cfg.get('backend')=='deepseek_api':
                 trace_dir=Path('output/deepseek_review/traces');trace_dir.mkdir(parents=True,exist_ok=True)
                 (trace_dir/(patient_ref+'_'+source_hash(evidence)[:16]+'.json')).write_text(json.dumps({'reviewer_model':cfg['model'],'rounds':rounds},ensure_ascii=False,indent=2),encoding='utf-8')

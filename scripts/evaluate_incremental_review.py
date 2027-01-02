@@ -41,6 +41,8 @@ def evaluate(case, folder):
         transfer_exam_results='胸部CT提示双肺炎症。')}
     sources = [dict(source_id='raw:1', text=f'{DAY} 转入原因：重症肺炎转入。胸部CT提示双肺炎症。{truth}'),
                dict(source_id='new_daily:'+DAY, text=truth)]
+    if gate.daily_layout():
+        sources.append(dict(source_id='prepared_day_facts',text='合成测试工作表：'+truth))
     context = dict(kind='daily', source_contract='synthetic', target_date=DAY)
     packet = dict(candidate=candidate, sources=sources, publication_context=context)
     requirements, validate = worker.publication_rules([], packet)
@@ -49,6 +51,9 @@ def evaluate(case, folder):
         body, receipt = gate.review_and_repair(candidate, sources, 'synthetic', publication_context=context,
             api_review=True, publication_requirements=requirements, candidate_validator=validate)
         worker.p.verify_native_rounds(packet, receipt, gate.SEU_ENDPOINT)
+        expected=gate.daily_layout()
+        if expected and not all(r.get('input_layout')==expected for r in receipt['citation_rounds']):
+            raise ValueError('未运行精简审核')
         after = measure(body, required, prohibited)
         summary.update(after=after, rounds=len(receipt['rounds']), unchanged=body == candidate)
         summary['passed'] = (after['required_hits'] == len(required) and not after['prohibited_hits']
